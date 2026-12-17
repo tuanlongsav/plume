@@ -55,12 +55,43 @@ extension InjectedScript {
         var lines = plumeRowLines(el);
         return lines[0] || el.getAttribute("aria-label") || "";
     }
-    function fresh(selector, before) {
-        return Array.prototype.filter.call(document.querySelectorAll(selector),
-            function (el) { return before.indexOf(el) === -1; });
+    function isVisible(el) {
+        try {
+            var r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        } catch (e) { return false; }
     }
-    function snapshot(selector) {
-        return Array.prototype.slice.call(document.querySelectorAll(selector));
+    function snapshot(selector, itemSelector) {
+        var list = document.querySelectorAll(selector);
+        var snap = [];
+        for (var i = 0; i < list.length; i++) {
+            var el = list[i];
+            snap.push({
+                el: el,
+                visible: isVisible(el),
+                items: itemSelector ? el.querySelectorAll(itemSelector).length : 0
+            });
+        }
+        return snap;
+    }
+    // Prefer newly mounted nodes, but also catch reused React portals that were
+    // empty/hidden before the click and became populated/visible after it.
+    function fresh(selector, before, itemSelector) {
+        var now = document.querySelectorAll(selector);
+        var added = [], revealed = [];
+        for (var i = 0; i < now.length; i++) {
+            var el = now[i], prev = null;
+            for (var j = 0; j < before.length; j++) {
+                if (before[j].el === el) { prev = before[j]; break; }
+            }
+            if (!prev) {
+                added.push(el);
+            } else if ((!prev.visible && isVisible(el))
+                || (itemSelector && prev.items === 0 && el.querySelectorAll(itemSelector).length > 0)) {
+                revealed.push(el);
+            }
+        }
+        return added.length ? added : revealed;
     }
     function backOut() {
         try {
@@ -100,10 +131,10 @@ extension InjectedScript {
     }, 2000);
     if (!button) return "no-menu";
 
-    var menusBefore = snapshot('[role="menu"]');
+    var menusBefore = snapshot('[role="menu"]', '[role="menuitem"]');
     button.click();
     var item = await until(function () {
-        var menus = fresh('[role="menu"]', menusBefore);
+        var menus = fresh('[role="menu"]', menusBefore, '[role="menuitem"]');
         for (var m = 0; m < menus.length; m++) {
             var items = menus[m].querySelectorAll('[role="menuitem"]');
             for (var i = 0; i < items.length; i++) {
@@ -114,10 +145,10 @@ extension InjectedScript {
     }, 2500);
     if (!item) { backOut(); return "no-item"; }
 
-    var dialogsBefore = snapshot('[role="dialog"], [role="alertdialog"]');
+    var dialogsBefore = snapshot('[role="dialog"], [role="alertdialog"]', '[role="button"], button');
     item.click();
     var confirm = await until(function () {
-        var dialogs = fresh('[role="dialog"], [role="alertdialog"]', dialogsBefore);
+        var dialogs = fresh('[role="dialog"], [role="alertdialog"]', dialogsBefore, '[role="button"], button');
         for (var d = 0; d < dialogs.length; d++) {
             var buttons = dialogs[d].querySelectorAll('[role="button"], button');
             for (var i = 0; i < buttons.length; i++) {

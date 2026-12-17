@@ -77,7 +77,7 @@ public final class SpinnerView: NSView {
     public override var intrinsicContentSize: NSSize { NSSize(width: diameter, height: diameter) }
 
     public func start() {
-        guard !Theme.reduceMotion else { return }
+        guard !Theme.reduceMotion, arc.animation(forKey: "spin") == nil else { return }
         let spin = CABasicAnimation(keyPath: "transform.rotation.z")
         spin.fromValue = 0
         spin.toValue = -Double.pi * 2
@@ -135,7 +135,7 @@ public final class ShimmerBar: NSView {
     }
 
     public func start() {
-        guard !Theme.reduceMotion else { return }
+        guard !Theme.reduceMotion, gradient.animation(forKey: "shimmer") == nil else { return }
         let anim = CABasicAnimation(keyPath: "locations")
         anim.fromValue = [-0.3, 0.0, 0.3]
         anim.toValue = [0.7, 1.0, 1.3]
@@ -168,8 +168,11 @@ public final class ProgressBar: NSView {
 
     public override func layout() {
         super.layout()
-        CATransaction.withoutAnimation {
-            segment.frame = CGRect(x: 0, y: 0, width: bounds.width * 0.3, height: bounds.height)
+        applySegmentLayout()
+        if Theme.reduceMotion {
+            animatedWidth = -1
+            segment.removeAnimation(forKey: "progress")
+            return
         }
         // (Re)bind the animation to the current width once we actually have
         // one. Only when it changed: layout passes are frequent, and each
@@ -178,8 +181,36 @@ public final class ProgressBar: NSView {
         restart()
     }
 
-    public func start() { running = true; restart() }
+    public func start() {
+        running = true
+        if Theme.reduceMotion {
+            animatedWidth = -1
+            segment.removeAnimation(forKey: "progress")
+            applySegmentLayout()
+            return
+        }
+        if bounds.width == animatedWidth, segment.animation(forKey: "progress") != nil {
+            return
+        }
+        applySegmentLayout()
+        restart()
+    }
+
     public func stop() { running = false; animatedWidth = -1; segment.removeAnimation(forKey: "progress") }
+
+    private func applySegmentLayout() {
+        CATransaction.withoutAnimation {
+            if Theme.reduceMotion {
+                // Under Reduce Motion, show a calm full-width translucent bar
+                // instead of a frozen 30% stub pinned to the left edge.
+                segment.frame = bounds
+                segment.opacity = 0.45
+            } else {
+                segment.frame = CGRect(x: 0, y: 0, width: bounds.width * 0.3, height: bounds.height)
+                segment.opacity = 1
+            }
+        }
+    }
 
     /// Animation values depend on the laid-out width, so this is a no-op until
     /// `bounds.width > 0`; `layout()` calls it again once that holds.
@@ -201,6 +232,7 @@ public final class ProgressBar: NSView {
 // MARK: - Primary gradient button ("Thử lại")
 
 public final class GradientButton: NSButton {
+    private static let cornerRadius: CGFloat = 10
     private let gradient = CAGradientLayer()
     private let hover = CALayer()
     private var tracker: NSTrackingArea?
@@ -219,13 +251,13 @@ public final class GradientButton: NSButton {
         gradient.colors = Theme.gradientColors
         gradient.startPoint = CGPoint(x: 0, y: 1)
         gradient.endPoint = CGPoint(x: 1, y: 0)
-        gradient.cornerRadius = 10
+        gradient.cornerRadius = Self.cornerRadius
         layer?.addSublayer(gradient)
         hover.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
-        hover.cornerRadius = 10
+        hover.cornerRadius = Self.cornerRadius
         hover.isHidden = true
         layer?.addSublayer(hover)
-        layer?.cornerRadius = 10
+        layer?.cornerRadius = Self.cornerRadius
         layer?.shadowColor = Theme.indigo700.cgColor
         layer?.shadowOpacity = 0.45
         layer?.shadowRadius = 9
@@ -245,6 +277,26 @@ public final class GradientButton: NSButton {
         CATransaction.withoutAnimation {
             gradient.frame = bounds
             hover.frame = bounds
+            if bounds.width > 0, bounds.height > 0 {
+                let r = min(Self.cornerRadius, min(bounds.width, bounds.height) / 2)
+                layer?.shadowPath = CGPath(roundedRect: bounds,
+                                           cornerWidth: r, cornerHeight: r,
+                                           transform: nil)
+            } else {
+                layer?.shadowPath = nil
+            }
+        }
+    }
+
+    public override func viewDidHide() {
+        super.viewDidHide()
+        CATransaction.withoutAnimation { hover.isHidden = true }
+    }
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            CATransaction.withoutAnimation { hover.isHidden = true }
         }
     }
 

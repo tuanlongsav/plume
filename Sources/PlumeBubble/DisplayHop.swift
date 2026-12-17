@@ -137,12 +137,43 @@ public enum DisplayHop {
 }
 
 /// Thin AppKit adapter connecting `DisplayHop`'s pure geometry to `NSScreen.screens`.
+/// Caches the live `(screens, frames)` snapshot between display-reconfiguration
+/// notifications so the 120 Hz physics loop never bridges `NSScreen.screens`
+/// thousands of times per second.
 final class ScreenResolver {
     private var lastKnownScreen: NSScreen? = NSScreen.main ?? NSScreen.screens.first
+    private var cachedScreens: [NSScreen] = []
+    private var cachedFrames: [CGRect] = []
+    private var cacheValid = false
 
-    func nearest(to p: NSPoint) -> NSScreen {
+    func invalidateCache() {
+        cacheValid = false
+        cachedScreens.removeAll(keepingCapacity: true)
+        cachedFrames.removeAll(keepingCapacity: true)
+    }
+
+    var screenCount: Int {
+        snapshot().screens.count
+    }
+
+    var hasScreens: Bool {
+        !snapshot().screens.isEmpty
+    }
+
+    private func snapshot() -> (screens: [NSScreen], frames: [CGRect]) {
+        if cacheValid { return (cachedScreens, cachedFrames) }
         let screens = NSScreen.screens
         let frames = screens.map(\.frame)
+        if !screens.isEmpty {
+            cachedScreens = screens
+            cachedFrames = frames
+            cacheValid = true
+        }
+        return (screens, frames)
+    }
+
+    func nearest(to p: NSPoint) -> NSScreen {
+        let (screens, frames) = snapshot()
         let found = DisplayHop.nearestFrameIndex(to: p, canvas: Chain.canvas, in: frames)
             .map { screens[$0] } ?? NSScreen.main
         if let found { lastKnownScreen = found; return found }
@@ -152,18 +183,18 @@ final class ScreenResolver {
     }
 
     func beyond(_ current: NSScreen, velocity v: NSPoint) -> NSScreen? {
-        let screens = NSScreen.screens
+        let (screens, frames) = snapshot()
         guard let idx = screens.firstIndex(where: { $0 === current }) else { return nil }
-        return DisplayHop.frameIndexBeyond(currentIndex: idx, velocity: v, in: screens.map(\.frame))
+        return DisplayHop.frameIndexBeyond(currentIndex: idx, velocity: v, in: frames)
             .map { screens[$0] }
     }
 
     func acrossSeam(from head: NSPoint, cursor: NSPoint) -> NSScreen? {
-        let screens = NSScreen.screens
+        let (screens, frames) = snapshot()
         let current = nearest(to: head)
         guard let idx = screens.firstIndex(where: { $0 === current }) else { return nil }
         return DisplayHop.frameIndexAcrossSeam(
-            currentIndex: idx, head: head, cursor: cursor, in: screens.map(\.frame)
+            currentIndex: idx, head: head, cursor: cursor, in: frames
         ).map { screens[$0] }
     }
 

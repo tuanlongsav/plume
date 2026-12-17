@@ -1,5 +1,4 @@
 import AppKit
-import PlumeBubble
 import PlumeCore
 import PlumeUI
 import PlumeUpdater
@@ -97,9 +96,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         // In bubble mode the main window is intentionally hidden — leave it that
-        // way and just resurface the bubble.
-        if ChatBubbleController.isOpen { return true }
-        if !flag { window.makeKeyAndOrderFront(nil) }
+        // way and resurface the bubbles / expanded card onto the active Space.
+        if bubbleMode.isOpen {
+            bubbleMode.resurfaceOnReopen()
+            return true
+        }
+        if !flag || !window.isVisible || window.isMiniaturized {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil)
+            NSApp.plumeActivate(fromShortcut: true)
+        }
         return true
     }
 
@@ -107,7 +113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         // Bubble mode deliberately hides the main window and leaves only panels,
         // which AppKit does not count as windows here. With the menu bar icon on,
         // closing the window leaves Plume running there, notifications and all.
-        return !ChatBubbleController.isOpen && !Preferences.menuBarIcon
+        return !bubbleMode.isOpen && !Preferences.menuBarIcon
     }
 
     // MARK: Menu bar icon and global shortcut
@@ -115,8 +121,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     /// Left click on the menu bar icon, or the global shortcut: bring the
     /// chats up, or put them away when they are already in front (`Summon`).
     @objc func summon() {
-        if let bubbles = ChatBubbleController.shared {
-            bubbles.toggleCardFromShortcut()
+        if bubbleMode.isOpen {
+            bubbleMode.toggleCardFromShortcut()
             return
         }
         switch summonAction {
@@ -206,15 +212,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             // Bubble mode: the main window is hidden and its web view is on
             // loan to the card, so surfacing it shows an empty shell — and
             // pulls the user out of whatever fullscreen Space they were in.
-            if let bubbles = ChatBubbleController.shared {
-                bubbles.openFromNotification { [weak self] done in
+            if bubbleMode.isOpen {
+                bubbleMode.openFromNotification { [weak self] done in
                     self?.controller.activateNotification(id: id, completion: done)
                 }
                 completionHandler()
                 return
             }
-            NSApp.plumeActivate()
+            if window.isMiniaturized { window.deminiaturize(nil) }
             window.makeKeyAndOrderFront(nil)
+            NSApp.plumeActivate(fromShortcut: true)
             controller.activateNotification(id: id)
         }
         completionHandler()
@@ -255,12 +262,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     @objc func setBubbleLimit(_ sender: NSMenuItem) {
-        defer { ChatBubbleController.shared?.applyBubbleLimit() }
+        defer { bubbleMode.applyBubbleLimit() }
         Preferences.bubbleLimit = sender.tag
     }
 
     @objc func setBubbleFollowDisplay(_ sender: NSMenuItem) {
         Preferences.bubbleFollowActiveDisplay = sender.tag == 1
+        bubbleMode.refreshDisplayFollowPreference()
     }
 
     @objc func toggleChatBubble() { bubbleMode.toggle() }
@@ -277,9 +285,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         window.level = float ? .floating : .normal
     }
 
-    // Drop the floating level for full screen, restore it on exit.
+    // Drop the floating level for full screen, restore it on exit or failure.
     func windowWillEnterFullScreen(_ notification: Notification) { window.level = .normal }
-    func windowDidExitFullScreen(_ notification: Notification) { applyAlwaysOnTop() }
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) { applyAlwaysOnTop() }
+    func windowDidExitFullScreen(_ notification: Notification) {
+        applyAlwaysOnTop()
+        _ = bubbleMode.finishHidingMainWindowIfNeeded()
+    }
 
     // Conversation navigation (Caprine port)
     @objc func nextConversation() { controller.nextConversation() }
@@ -297,7 +309,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     /// is key must not see ⌘+ silently rescale the window behind it, and the
     /// bubble card keeps zoom 1 (`WebViewController.lendWebView`).
     private var canZoomPage: Bool {
-        !ChatBubbleController.isOpen && NSApp.keyWindow === window
+        !bubbleMode.isOpen && NSApp.keyWindow === window
     }
 
     @objc func toggleShortcuts()  { Preferences.shortcuts.toggle() }
@@ -306,11 +318,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         MainMenuBuilder.validate(
             item,
-            controller: controller,
-            window: window,
-            hasHotKey: hotKey != nil,
-            canZoomPage: canZoomPage,
-            summonAction: summonAction
+            context: .init(
+                controller: controller,
+                window: window,
+                isBubbleModeOpen: bubbleMode.isOpen,
+                hasHotKey: hotKey != nil,
+                canZoomPage: canZoomPage,
+                summonAction: summonAction
+            )
         )
     }
 }

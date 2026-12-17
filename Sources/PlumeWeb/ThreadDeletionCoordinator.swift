@@ -10,6 +10,9 @@ final class ThreadDeletionCoordinator: NSObject {
     private weak var pageBridge: MessengerPageBridge?
     /// The sidebar row a native right-click menu is currently open for.
     private var pendingRowDelete: (url: URL, name: String)?
+    /// Prevents double-triggering the delete confirmation/flow while one is
+    /// already fetching conversation metadata, confirming, or running.
+    private var isDeleting = false
 
     func attach(webView: WKWebView, pageBridge: MessengerPageBridge) {
         self.webView = webView
@@ -20,12 +23,17 @@ final class ThreadDeletionCoordinator: NSObject {
 
     /// Menu path: delete the conversation that is open right now.
     func deleteCurrentConversation() {
-        guard let url = ThreadURL.canonical(from: webView?.url) else { return }
+        guard !isDeleting,
+              let url = ThreadURL.canonical(from: webView?.url),
+              let pageBridge
+        else { return }
+        isDeleting = true
         // The alert should name who is about to be deleted; the list knows.
-        pageBridge?.fetchConversations(limit: 80) { [weak self] convos in
+        pageBridge.fetchConversations(limit: 80) { [weak self] convos in
+            guard let self else { return }
             let id = ThreadURL.id(from: url)
             let name = convos.first { ThreadURL.id(from: $0.url) == id }?.name ?? ""
-            self?.confirmAndDeleteConversation(url: url, name: name)
+            self.presentConfirmationAndDelete(url: url, name: name, completion: nil)
         }
     }
 
@@ -38,9 +46,10 @@ final class ThreadDeletionCoordinator: NSObject {
         pendingRowDelete = (url, body["name"] as? String ?? "")
         let menu = NSMenu()
         menu.addItem(.deleteChat(target: self, action: #selector(deleteFromRowMenu)))
-        menu.popUp(positioning: nil,
-                   at: webView.convert(window.mouseLocationOutsideOfEventStream, from: nil),
-                   in: webView)
+        let selected = menu.popUp(positioning: nil,
+                                  at: webView.convert(window.mouseLocationOutsideOfEventStream, from: nil),
+                                  in: webView)
+        if !selected { pendingRowDelete = nil }
     }
 
     @objc private func deleteFromRowMenu() {
@@ -54,6 +63,13 @@ final class ThreadDeletionCoordinator: NSObject {
     /// conversation is really gone.
     func confirmAndDeleteConversation(url: URL, name: String,
                                       completion: ((Bool) -> Void)? = nil) {
+        guard !isDeleting else { completion?(false); return }
+        isDeleting = true
+        presentConfirmationAndDelete(url: url, name: name, completion: completion)
+    }
+
+    private func presentConfirmationAndDelete(url: URL, name: String,
+                                              completion: ((Bool) -> Void)?) {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = name.isEmpty
@@ -72,13 +88,24 @@ final class ThreadDeletionCoordinator: NSObject {
             holdOverlay: true,
             alwaysLiftFallback: true
         ) { [weak self] response in
-            guard response == .alertSecondButtonReturn, let self else { completion?(false); return }
+            guard let self else { completion?(false); return }
+            guard response == .alertSecondButtonReturn else {
+                self.isDeleting = false
+                completion?(false)
+                return
+            }
             self.runDelete(url: url, completion: completion)
         }
     }
 
     private func runDelete(url: URL, completion: ((Bool) -> Void)?) {
-        pageBridge?.deleteThread(url: url) { [weak self] outcome in
+        guard let pageBridge else {
+            isDeleting = false
+            completion?(false)
+            return
+        }
+        pageBridge.deleteThread(url: url) { [weak self] outcome in
+            self?.isDeleting = false
             if let message = outcome.failureMessage { self?.showDeleteFailure(message) }
             completion?(outcome == .ok)
         }

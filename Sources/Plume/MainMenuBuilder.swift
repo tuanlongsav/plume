@@ -19,6 +19,15 @@ enum MainMenuBuilder {
         return mainMenu
     }
 
+    struct ValidationContext {
+        let controller: WebViewController
+        let window: NSWindow
+        let isBubbleModeOpen: Bool
+        let hasHotKey: Bool
+        let canZoomPage: Bool
+        let summonAction: Summon.Action
+    }
+
     /// Right-click menu of the menu bar icon. Built on each open, so its
     /// titles and checkmarks are current; `validate` fills them in.
     static func buildStatusMenu(target: AppDelegate) -> NSMenu {
@@ -28,25 +37,15 @@ enum MainMenuBuilder {
         menu.addItem(withTitle: L.t("Bong bóng", "Chat Bubble"),
                      action: #selector(AppDelegate.toggleChatBubble), keyEquivalent: "").target = target
         menu.addItem(.separator())
-        menu.addItem(withTitle: L.t("Phím tắt toàn cục \(Summon.hotKeyLabel)",
-                                    "Global Shortcut \(Summon.hotKeyLabel)"),
-                     action: #selector(AppDelegate.toggleGlobalHotKey), keyEquivalent: "").target = target
-        menu.addItem(withTitle: L.t("Hiện biểu tượng trên thanh menu", "Show in Menu Bar"),
-                     action: #selector(AppDelegate.toggleMenuBarIcon), keyEquivalent: "").target = target
-        menu.addItem(withTitle: L.t("Ẩn số chưa đọc", "Hide Unread Count"),
-                     action: #selector(AppDelegate.toggleHideUnreadCount), keyEquivalent: "").target = target
+        addQuickSettingItems(to: menu, target: target)
         menu.addItem(.separator())
         menu.addItem(withTitle: L.t("Thoát Plume", "Quit Plume"),
                      action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         return menu
     }
 
-    static func validate(_ item: NSMenuItem,
-                         controller: WebViewController,
-                         window: NSWindow,
-                         hasHotKey: Bool,
-                         canZoomPage: Bool,
-                         summonAction: Summon.Action) -> Bool {
+    static func validate(_ item: NSMenuItem, context: ValidationContext) -> Bool {
+        let controller = context.controller
         switch item.action {
         // Mirror the toolbar: grey out when there's nowhere to go.
         case #selector(AppDelegate.goBack):    return controller.canGoBack
@@ -64,21 +63,21 @@ enum MainMenuBuilder {
             let follow = Preferences.bubbleFollowActiveDisplay
             item.state = (item.tag == 1) == follow ? .on : .off
         case #selector(AppDelegate.toggleChatBubble):
-            item.title = ChatBubbleController.isOpen
+            item.title = context.isBubbleModeOpen
                 ? L.t("Về cửa sổ chính", "Back to Main Window")
                 : L.t("Chuyển sang bong bóng", "Switch to Chat Bubble")
-        case #selector(AppDelegate.zoomInPage):     return canZoomPage && PageZoom.canZoomIn(controller.pageZoom)
-        case #selector(AppDelegate.zoomOutPage):    return canZoomPage && PageZoom.canZoomOut(controller.pageZoom)
-        case #selector(AppDelegate.actualSizePage): return canZoomPage && !PageZoom.isActual(controller.pageZoom)
+        case #selector(AppDelegate.zoomInPage):     return context.canZoomPage && PageZoom.canZoomIn(controller.pageZoom)
+        case #selector(AppDelegate.zoomOutPage):    return context.canZoomPage && PageZoom.canZoomOut(controller.pageZoom)
+        case #selector(AppDelegate.actualSizePage): return context.canZoomPage && !PageZoom.isActual(controller.pageZoom)
         case #selector(AppDelegate.toggleMenuBarIcon): item.state = Preferences.menuBarIcon ? .on : .off
         case #selector(AppDelegate.toggleHideUnreadCount): item.state = Preferences.hideUnreadCount ? .on : .off
         // Ticked only while registered (`toggleGlobalHotKey`).
-        case #selector(AppDelegate.toggleGlobalHotKey): item.state = hasHotKey ? .on : .off
+        case #selector(AppDelegate.toggleGlobalHotKey): item.state = context.hasHotKey ? .on : .off
         case #selector(AppDelegate.summon):
-            if ChatBubbleController.isOpen {
+            if context.isBubbleModeOpen {
                 item.title = L.t("Mở / gập bong bóng", "Open / Fold Chat Bubble")
             } else {
-                item.title = summonAction == .hide ? L.t("Ẩn Plume", "Hide Plume") : L.t("Mở Plume", "Open Plume")
+                item.title = context.summonAction == .hide ? L.t("Ẩn Plume", "Hide Plume") : L.t("Mở Plume", "Open Plume")
             }
         case #selector(AppDelegate.toggleShortcuts): item.state = Preferences.shortcuts ? .on : .off
         case #selector(AppDelegate.toggleAutoUpdate): item.state = Preferences.autoUpdateCheck ? .on : .off
@@ -89,17 +88,27 @@ enum MainMenuBuilder {
         // The card composes from its own list; a fallback page load here
         // would empty the list the chain is built from.
         case #selector(AppDelegate.newMessage):
-            return Preferences.shortcuts && !ChatBubbleController.isOpen
+            return Preferences.shortcuts && !context.isBubbleModeOpen
         // The bubble card has its own delete, on the picker's rows.
         case #selector(AppDelegate.deleteConversation):
-            return controller.canDeleteCurrentConversation && !ChatBubbleController.isOpen
+            return controller.canDeleteCurrentConversation && !context.isBubbleModeOpen
         case #selector(AppDelegate.toggleChrome):
-            item.title = (window.toolbar?.isVisible ?? true)
+            item.title = (context.window.toolbar?.isVisible ?? true)
                 ? L.t("Ẩn thanh công cụ", "Hide Toolbar")
                 : L.t("Hiện thanh công cụ", "Show Toolbar")
         default: break
         }
         return true
+    }
+
+    private static func addQuickSettingItems(to menu: NSMenu, target: AppDelegate) {
+        menu.addItem(withTitle: L.t("Hiện biểu tượng trên thanh menu", "Show in Menu Bar"),
+                     action: #selector(AppDelegate.toggleMenuBarIcon), keyEquivalent: "").target = target
+        menu.addItem(withTitle: L.t("Ẩn số chưa đọc", "Hide Unread Count"),
+                     action: #selector(AppDelegate.toggleHideUnreadCount), keyEquivalent: "").target = target
+        menu.addItem(withTitle: L.t("Phím tắt toàn cục \(Summon.hotKeyLabel)",
+                                    "Global Shortcut \(Summon.hotKeyLabel)"),
+                     action: #selector(AppDelegate.toggleGlobalHotKey), keyEquivalent: "").target = target
     }
 
     // MARK: Submenu builders
@@ -115,13 +124,7 @@ enum MainMenuBuilder {
         appMenu.addItem(withTitle: L.t("Tự động kiểm tra cập nhật", "Check for Updates Automatically"),
                         action: #selector(AppDelegate.toggleAutoUpdate), keyEquivalent: "").target = target
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: L.t("Hiện biểu tượng trên thanh menu", "Show in Menu Bar"),
-                        action: #selector(AppDelegate.toggleMenuBarIcon), keyEquivalent: "").target = target
-        appMenu.addItem(withTitle: L.t("Ẩn số chưa đọc", "Hide Unread Count"),
-                        action: #selector(AppDelegate.toggleHideUnreadCount), keyEquivalent: "").target = target
-        appMenu.addItem(withTitle: L.t("Phím tắt toàn cục \(Summon.hotKeyLabel)",
-                                       "Global Shortcut \(Summon.hotKeyLabel)"),
-                        action: #selector(AppDelegate.toggleGlobalHotKey), keyEquivalent: "").target = target
+        addQuickSettingItems(to: appMenu, target: target)
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: L.t("Ẩn Plume", "Hide Plume"),
                         action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")

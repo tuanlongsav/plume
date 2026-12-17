@@ -6,6 +6,24 @@ import Foundation
 public enum Preferences {
     private static let defaults = UserDefaults.standard
 
+    private static func boolDefaultTrue(_ key: String) -> Bool {
+        defaults.object(forKey: key) as? Bool ?? true
+    }
+
+    private static func clampBubbleLimit(_ value: Int) -> Int {
+        max(1, min(value, bubbleLimitChoices.max() ?? 12))
+    }
+
+    private static func clampBubbleSize(_ value: CGFloat) -> CGFloat {
+        max(32, min(value, 80))
+    }
+
+    /// Test hook: drop the in-memory `bubbleSize` cache so tests can exercise
+    /// clamping directly against raw `UserDefaults` values.
+    static func clearBubbleSizeCache() {
+        cachedBubbleSize = nil
+    }
+
     /// Force dark native appearance (web content follows via prefers-color-scheme).
     /// nil ⇒ follow the system.
     public static var forceDark: Bool? {
@@ -22,13 +40,13 @@ public enum Preferences {
     /// Plume style layer (escape hatch if a selector breaks Messenger's
     /// layout after a DOM change). Defaults to on.
     public static var webStyling: Bool {
-        get { defaults.object(forKey: "plume.webStyling") as? Bool ?? true }
+        get { boolDefaultTrue("plume.webStyling") }
         set { defaults.set(newValue, forKey: "plume.webStyling") }
     }
 
     /// Show the native toolbar chrome. Defaults to on; off ⇒ zero-chrome.
     public static var toolbarVisible: Bool {
-        get { defaults.object(forKey: "plume.toolbar") as? Bool ?? true }
+        get { boolDefaultTrue("plume.toolbar") }
         set { defaults.set(newValue, forKey: "plume.toolbar") }
     }
 
@@ -42,7 +60,7 @@ public enum Preferences {
     /// Block third-party ad and analytics hosts (`TrackerRules`). Defaults to
     /// on: the list holds nothing Messenger needs.
     public static var blockTrackers: Bool {
-        get { defaults.object(forKey: "plume.blockTrackers") as? Bool ?? true }
+        get { boolDefaultTrue("plume.blockTrackers") }
         set { defaults.set(newValue, forKey: "plume.blockTrackers") }
     }
 
@@ -80,8 +98,8 @@ public enum Preferences {
 
     /// How many contact bubbles the chain may hold, newest first.
     public static var bubbleLimit: Int {
-        get { (defaults.object(forKey: "plume.bubbleLimit") as? Int) ?? 5 }
-        set { defaults.set(max(1, min(newValue, bubbleLimitChoices.max() ?? 12)), forKey: "plume.bubbleLimit") }
+        get { clampBubbleLimit((defaults.object(forKey: "plume.bubbleLimit") as? Int) ?? 5) }
+        set { defaults.set(clampBubbleLimit(newValue), forKey: "plume.bubbleLimit") }
     }
 
     /// Values offered for `bubbleSize`, with their menu labels (vi, en).
@@ -97,12 +115,13 @@ public enum Preferences {
     public static var bubbleSize: CGFloat {
         get {
             if let v = cachedBubbleSize { return v }
-            let v = (defaults.object(forKey: "plume.bubbleSize") as? Double).map { CGFloat($0) } ?? 46
+            let raw = (defaults.object(forKey: "plume.bubbleSize") as? Double).map { CGFloat($0) } ?? 46
+            let v = clampBubbleSize(raw)
             cachedBubbleSize = v
             return v
         }
         set {
-            let v = max(32, min(newValue, 80))
+            let v = clampBubbleSize(newValue)
             defaults.set(Double(v), forKey: "plume.bubbleSize")
             cachedBubbleSize = v
         }
@@ -141,7 +160,7 @@ public enum Preferences {
     /// When false, heads stay where the user parked them (drag to move displays).
     /// Defaults to on — the previous always-follow behaviour.
     public static var bubbleFollowActiveDisplay: Bool {
-        get { defaults.object(forKey: "plume.bubbleFollowDisplay") as? Bool ?? true }
+        get { boolDefaultTrue("plume.bubbleFollowDisplay") }
         set { defaults.set(newValue, forKey: "plume.bubbleFollowDisplay") }
     }
 
@@ -161,7 +180,7 @@ public enum Preferences {
 
     /// Conversation keyboard navigation (Caprine port). Defaults to on.
     public static var shortcuts: Bool {
-        get { defaults.object(forKey: "plume.shortcuts") as? Bool ?? true }
+        get { boolDefaultTrue("plume.shortcuts") }
         set { defaults.set(newValue, forKey: "plume.shortcuts") }
     }
 
@@ -169,7 +188,7 @@ public enum Preferences {
 
     /// Look for a new release once a day. Defaults to on.
     public static var autoUpdateCheck: Bool {
-        get { defaults.object(forKey: "plume.autoUpdateCheck") as? Bool ?? true }
+        get { boolDefaultTrue("plume.autoUpdateCheck") }
         set { defaults.set(newValue, forKey: "plume.autoUpdateCheck") }
     }
 

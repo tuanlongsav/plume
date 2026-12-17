@@ -30,6 +30,7 @@ public final class FeatherView: NSView {
         self.monoColor = monoColor
         super.init(frame: .zero)
         wantsLayer = true
+        clipsToBounds = false
         layer?.addSublayer(container)
         container.bounds = CGRect(x: 0, y: 0, width: 64, height: 72)
         container.anchorPoint = CGPoint(x: 0.5, y: 0.5)
@@ -44,8 +45,8 @@ public final class FeatherView: NSView {
     // MARK: Layer construction
 
     private func buildLayers() {
-        let leaf = Self.leafPath()
-        let strokes = Self.spineAndBarbsPath(includeBarbs: variant == .fullColor)
+        let leaf = Self.leafPath
+        let strokes = variant == .fullColor ? Self.spineAndBarbsPath : Self.spinePath
 
         switch variant {
         case .fullColor:
@@ -101,11 +102,13 @@ public final class FeatherView: NSView {
 
     public override func layout() {
         super.layout()
-        // Scale the 64×72 container to fit, centred; disable implicit animation.
+        // Fit the 64×72 viewBox via `sublayerTransform` (centred on `container`'s
+        // (0.5, 0.5) anchor) so `container.transform` stays free for the 1→1.055
+        // breathing animation without overriding the fit scale.
         let scale = min(bounds.width / 64, bounds.height / 72)
         CATransaction.withoutAnimation {
             container.position = CGPoint(x: bounds.midX, y: bounds.midY)
-            container.transform = CATransform3DMakeScale(scale, scale, 1)
+            container.sublayerTransform = CATransform3DMakeScale(scale, scale, 1)
             gradient.frame = container.bounds
         }
     }
@@ -113,9 +116,9 @@ public final class FeatherView: NSView {
     // MARK: Breathing animation (splash)
 
     /// scale 1→1.055, opacity .86→1, 3.6s ease-in-out, infinite. No-op under
-    /// Reduce Motion.
+    /// Reduce Motion or when already running.
     public func startBreathing() {
-        guard !Theme.reduceMotion else { return }
+        guard !Theme.reduceMotion, container.animation(forKey: "breathing") == nil else { return }
         let scale = CABasicAnimation(keyPath: "transform.scale")
         scale.fromValue = 1.0
         scale.toValue = 1.055
@@ -128,10 +131,10 @@ public final class FeatherView: NSView {
         group.autoreverses = true
         group.repeatCount = .infinity
         group.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        layer?.add(group, forKey: "breathing")
+        container.add(group, forKey: "breathing")
     }
 
-    public func stopBreathing() { layer?.removeAnimation(forKey: "breathing") }
+    public func stopBreathing() { container.removeAnimation(forKey: "breathing") }
 
     // MARK: Menu bar icon
 
@@ -147,11 +150,11 @@ public final class FeatherView: NSView {
             guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
             ctx.scaleBy(x: scale, y: scale)
             ctx.translateBy(x: -crop.minX, y: -crop.minY)
-            ctx.addPath(FeatherView.leafPath())
+            ctx.addPath(FeatherView.leafPath)
             ctx.setFillColor(NSColor.black.cgColor)
             ctx.fillPath()
             ctx.setBlendMode(.clear)
-            ctx.addPath(FeatherView.spineAndBarbsPath(includeBarbs: false))
+            ctx.addPath(FeatherView.spinePath)
             ctx.setLineWidth(4)
             ctx.setLineCap(.round)
             ctx.strokePath()
@@ -168,21 +171,26 @@ public final class FeatherView: NSView {
         CGPoint(x: x, y: 72 - y)   // flip SVG y-down → layer y-up
     }
 
-    private static func leafPath() -> CGPath {
+    private static let leafPath: CGPath = {
         let path = CGMutablePath()
         path.move(to: p(32, 3))
         path.addCurve(to: p(34, 68), control1: p(49, 20), control2: p(49, 50))
         path.addCurve(to: p(30, 68), control1: p(33, 69.4), control2: p(31, 69.4))
         path.addCurve(to: p(32, 3),  control1: p(15, 50), control2: p(15, 20))
         path.closeSubpath()
-        return path
-    }
+        return path.copy() ?? path
+    }()
 
-    private static func spineAndBarbsPath(includeBarbs: Bool) -> CGPath {
+    private static let spinePath: CGPath = {
         let path = CGMutablePath()
-        // spine
-        path.move(to: p(32, 11)); path.addLine(to: p(32, 63))
-        guard includeBarbs else { return path }
+        path.move(to: p(32, 11))
+        path.addLine(to: p(32, 63))
+        return path.copy() ?? path
+    }()
+
+    private static let spineAndBarbsPath: CGPath = {
+        let path = CGMutablePath()
+        path.addPath(spinePath)
         // barbs (left + mirrored right)
         let barbs: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
             (32, 22, 23, 27), (32, 22, 41, 27),
@@ -193,6 +201,6 @@ public final class FeatherView: NSView {
         for (x0, y0, x1, y1) in barbs {
             path.move(to: p(x0, y0)); path.addLine(to: p(x1, y1))
         }
-        return path
-    }
+        return path.copy() ?? path
+    }()
 }

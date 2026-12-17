@@ -69,18 +69,56 @@ final class BubbleModeCoordinator {
     /// Bubble mode is restored once per launch, on the first load that
     /// actually succeeded — `onPageReady`, not `onChromeUpdate`.
     private var didRestoreMode = false
+    /// Monotonic token cancelling any in-flight `enter()` / retry sequence when
+    /// another `toggle()` or `exit()` supersedes it.
+    private let enterGate = RetryGate()
+    /// Set when entering bubble mode while the main window owns a native
+    /// fullscreen Space, so `windowDidExitFullScreen` finishes hiding it cleanly.
+    private var hideAfterFullScreenExit = false
 
     init(window: NSWindow, controller: WebViewController) {
         self.window = window
         self.controller = controller
     }
 
+    var isOpen: Bool { ChatBubbleController.isOpen }
+
+    func toggleCardFromShortcut() {
+        ChatBubbleController.shared?.toggleCardFromShortcut()
+    }
+
+    func openFromNotification(_ activate: (@escaping (Bool) -> Void) -> Void) {
+        ChatBubbleController.shared?.openFromNotification(activate)
+    }
+
+    func applyBubbleLimit() {
+        ChatBubbleController.shared?.applyBubbleLimit()
+    }
+
+    func refreshDisplayFollowPreference() {
+        ChatBubbleController.shared?.refreshDisplayFollowPreference()
+    }
+
+    func resurfaceOnReopen() {
+        ChatBubbleController.shared?.resurfaceForReopen()
+    }
+
+    /// Called by `AppDelegate.windowDidExitFullScreen` to complete hiding a
+    /// main window that was in native fullscreen when bubble mode started.
+    @discardableResult
+    func finishHidingMainWindowIfNeeded() -> Bool {
+        guard hideAfterFullScreenExit else { return false }
+        hideAfterFullScreenExit = false
+        if isOpen { window.orderOut(nil) }
+        return isOpen
+    }
+
     /// Bubble mode replaces the main window rather than sitting alongside it:
     /// the whole point is a compact, private surface, so leaving the full
     /// window on screen would defeat it.
     func toggle() {
-        if ChatBubbleController.isOpen { exit(); return }
-        enter(announce: true)
+        if isOpen { exit(); return }
+        startEnter(announce: true)
     }
 
     /// Restore the mode the app was last used in. Silent, and patient: on a
@@ -89,20 +127,26 @@ final class BubbleModeCoordinator {
     func restoreLastModeIfNeeded() {
         guard !didRestoreMode else { return }
         didRestoreMode = true
-        guard Preferences.bubbleMode, !ChatBubbleController.isOpen else { return }
-        enter(announce: false)
+        guard Preferences.bubbleMode, !isOpen else { return }
+        startEnter(announce: false)
+    }
+
+    private func startEnter(announce: Bool) {
+        let gen = enterGate.begin()
+        enter(announce: announce, attempt: 0, wentToChats: false, generation: gen)
     }
 
     /// Restoring is patient, which means it can still be pending when the user
     /// makes their own decision. Every retry re-reads the preference so a
     /// deliberate "leave bubble mode" is never undone a second later.
     private var restoreStillWanted: Bool {
-        Preferences.bubbleMode && !ChatBubbleController.isOpen
+        Preferences.bubbleMode && !isOpen
     }
 
     /// `wentToChats`: this attempt sequence loaded the chat list itself, so it
     /// must wait for it even when the user asked, instead of failing at once.
-    private func enter(announce: Bool, attempt: Int = 0, wentToChats: Bool = false) {
+    private func enter(announce: Bool, attempt: Int, wentToChats: Bool, generation: UInt64) {
+        guard enterGate.isCurrent(generation), !isOpen else { return }
         var wentToChats = wentToChats
         if controller.isOnLoginPage {
             guard announce else { return }
@@ -120,20 +164,21 @@ final class BubbleModeCoordinator {
             wentToChats = true
         }
         controller.fetchConversations(limit: Preferences.bubbleLimit) { [weak self] convos in
-            guard let self, !ChatBubbleController.isOpen else { return }
+            guard let self, self.enterGate.isCurrent(generation), !self.isOpen else { return }
             // The user may have decided for themselves while this was in flight.
             if !announce, !Preferences.bubbleMode { return }
             // Never hide the main window with nothing to replace it.
             guard !convos.isEmpty else {
                 if !announce || wentToChats, attempt < 8 {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                    self.enterGate.scheduleRetry(after: 1.2, token: generation) { [weak self] in
                         guard let self else { return }
                         if announce {
-                            guard !ChatBubbleController.isOpen else { return }
+                            guard !self.isOpen else { return }
                         } else {
                             guard self.restoreStillWanted else { return }
                         }
-                        self.enter(announce: announce, attempt: attempt + 1, wentToChats: wentToChats)
+                        self.enter(announce: announce, attempt: attempt + 1,
+                                   wentToChats: wentToChats, generation: generation)
                     }
                     return
                 }
@@ -155,12 +200,21 @@ final class BubbleModeCoordinator {
                 onExit: { [weak self] in self?.exit() }
             )
             self.controller.republishUnread()
-            self.window.orderOut(nil)
+            if self.window.styleMask.contains(.fullScreen) {
+                // Leave native fullscreen before ordering out so Mission Control
+                // does not keep an empty fullscreen Space around.
+                self.hideAfterFullScreenExit = true
+                self.window.toggleFullScreen(nil)
+            } else {
+                self.window.orderOut(nil)
+            }
             Preferences.bubbleMode = true
         }
     }
 
     func exit() {
+        enterGate.cancel()
+        hideAfterFullScreenExit = false
         Preferences.bubbleMode = false
         ChatBubbleController.hide()
         // Unconditional and idempotent: a main window with no web view in it is

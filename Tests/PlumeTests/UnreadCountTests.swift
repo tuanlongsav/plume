@@ -4,23 +4,23 @@ import XCTest
 final class UnreadCountTests: XCTestCase {
 
     func testParsesLeadingCount() {
-        XCTAssertEqual(UnreadBadge.count(from: "(3) Messenger"), 3)
-        XCTAssertEqual(UnreadBadge.count(from: "(150) Messenger"), 150)
+        XCTAssertEqual(UnreadTitle.count(from: "(3) Messenger"), 3)
+        XCTAssertEqual(UnreadTitle.count(from: "(150) Messenger"), 150)
     }
 
     func testZeroWhenNoCount() {
-        XCTAssertEqual(UnreadBadge.count(from: "Messenger"), 0)
-        XCTAssertEqual(UnreadBadge.count(from: nil), 0)
-        XCTAssertEqual(UnreadBadge.count(from: "(0) Messenger"), 0)
-        XCTAssertEqual(UnreadBadge.count(from: "() Messenger"), 0)
+        XCTAssertEqual(UnreadTitle.count(from: "Messenger"), 0)
+        XCTAssertNil(UnreadTitle.count(from: nil))
+        XCTAssertEqual(UnreadTitle.count(from: "(0) Messenger"), 0)
+        XCTAssertNil(UnreadTitle.count(from: "() Messenger"))
     }
 
     // Only a *leading* all-digit "(N)" counts — unrelated parentheses do not.
     func testIgnoresNonLeadingOrNonNumericParens() {
-        XCTAssertEqual(UnreadBadge.count(from: "Messenger (Work)"), 0)
-        XCTAssertEqual(UnreadBadge.count(from: "Foo (12) Bar"), 0)
-        XCTAssertEqual(UnreadBadge.count(from: "(a3) Messenger"), 0)
-        XCTAssertEqual(UnreadBadge.count(from: "(12"), 0)   // no closing paren
+        XCTAssertEqual(UnreadTitle.count(from: "Messenger (Work)"), 0)
+        XCTAssertNil(UnreadTitle.count(from: "Foo (12) Bar"))
+        XCTAssertNil(UnreadTitle.count(from: "(a3) Messenger"))
+        XCTAssertNil(UnreadTitle.count(from: "(12"))   // no closing paren
     }
 
     // Dock and app chip share this, so both show the same text.
@@ -42,10 +42,10 @@ final class UnreadCountTests: XCTestCase {
     // On facebook.com the title is only a trigger (its count includes
     // notifications); these pin what the parser itself does with those titles.
     func testFacebookTitleShapes() {
-        XCTAssertEqual(UnreadBadge.count(from: "(3) Facebook"), 3)
-        XCTAssertEqual(UnreadBadge.count(from: "(3) Messenger | Facebook"), 3)
-        XCTAssertEqual(UnreadBadge.count(from: "Facebook"), 0)
-        XCTAssertEqual(UnreadBadge.count(from: "An messaged you"), 0)
+        XCTAssertEqual(UnreadTitle.count(from: "(3) Facebook"), 3)
+        XCTAssertEqual(UnreadTitle.count(from: "(3) Messenger | Facebook"), 3)
+        XCTAssertEqual(UnreadTitle.count(from: "Facebook"), 0)
+        XCTAssertNil(UnreadTitle.count(from: "An messaged you"))
     }
 }
 
@@ -58,7 +58,12 @@ final class UnreadTitleTests: XCTestCase {
 
     func testRestingTitleMeansNothingUnread() {
         XCTAssertEqual(UnreadTitle.count(from: "Messenger"), 0)
+        XCTAssertEqual(UnreadTitle.count(from: "Facebook"), 0)
+        XCTAssertEqual(UnreadTitle.count(from: "Chats"), 0)
+        XCTAssertEqual(UnreadTitle.count(from: "Đoạn chat"), 0)
         XCTAssertEqual(UnreadTitle.count(from: "Messenger | Facebook"), 0)
+        XCTAssertEqual(UnreadTitle.count(from: "Chats | Messenger"), 0)
+        XCTAssertEqual(UnreadTitle.count(from: "Đoạn chat | Facebook"), 0)
         XCTAssertEqual(UnreadTitle.count(from: "Messenger (Work)"), 0)
     }
 
@@ -69,6 +74,15 @@ final class UnreadTitleTests: XCTestCase {
         XCTAssertNil(UnreadTitle.count(from: "An đã gửi cho bạn một tin nhắn"))
         XCTAssertNil(UnreadTitle.count(from: nil))
         XCTAssertNil(UnreadTitle.count(from: "(٣) An"))   // non-ASCII digits
+    }
+
+    // A sender whose name includes "Facebook" or "Messenger" must not be
+    // mistaken for the idle page title and blank the unread badge.
+    func testSenderNamedFacebookOrMessengerDoesNotBlankBadge() {
+        XCTAssertNil(UnreadTitle.count(from: "Facebook User sent you a message"))
+        XCTAssertNil(UnreadTitle.count(from: "Messenger Bot đã gửi tin nhắn"))
+        XCTAssertNil(UnreadTitle.count(from: "Facebook Support messaged you"))
+        XCTAssertNil(UnreadTitle.count(from: "Messenger Team"))
     }
 }
 

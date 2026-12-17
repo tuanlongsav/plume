@@ -17,10 +17,17 @@ public protocol OverlayHost: AnyObject {
 ///
 /// `.statusWindow` / `.floating` sit *below* another app's fullscreen content.
 /// `.screenSaver` is what actually stacks above a fullscreen Space.
-/// Apple marks `.fullScreenPrimary`, `.fullScreenAuxiliary` and
-/// `.canJoinAllApplications` as mutually exclusive: setting both auxiliary
-/// and canJoinAllApplications left panels stuck on the desktop Space behind
-/// another app's fullscreen window (visible again only after leaving it).
+///
+/// Apple's `NSWindow.CollectionBehavior` defines two *separate* mutually
+/// exclusive groups:
+/// - Fullscreen group: `.fullScreenPrimary`, `.fullScreenAuxiliary`, `.fullScreenNone`
+/// - Stage Manager / app group: `.primary`, `.auxiliary`, `.canJoinAllApplications`
+///
+/// `.fullScreenAuxiliary` and `.canJoinAllApplications` are NOT mutually
+/// exclusive — in fact `NSWindow.h` documents `.canJoinAllApplications` as
+/// joining fullscreen spaces *"when eligible"*. Without `.fullScreenAuxiliary`,
+/// titled resizable panels (`BubbleCardPanel`) are treated as ineligible and
+/// can open behind a fullscreen Space on the desktop Space.
 public enum PlumeOverlay {
     /// The currently active overlay host (set by bubble mode on show, cleared on hide).
     public static weak var activeHost: OverlayHost?
@@ -30,24 +37,48 @@ public enum PlumeOverlay {
 
     public static let level = NSWindow.Level.screenSaver
 
-    /// Join-all Spaces + Stage Manager / fullscreen overlays. No
-    /// `.fullScreenAuxiliary` — mutually exclusive with `.canJoinAllApplications`.
+    /// One tier above bubbles and card so menus, alerts and update sheets never
+    /// open underneath `.screenSaver` panels.
+    public static let modalLevel = NSWindow.Level(rawValue: level.rawValue + 1)
+
+    /// Join-all Spaces + fullscreen Space eligibility + Stage Manager overlays.
     public static var collectionBehavior: NSWindow.CollectionBehavior {
-        [.canJoinAllSpaces, .stationary, .ignoresCycle, .canJoinAllApplications]
+        [
+            .canJoinAllSpaces,
+            .fullScreenAuxiliary,
+            .fullScreenDisallowsTiling,
+            .stationary,
+            .ignoresCycle,
+            .canJoinAllApplications,
+        ]
     }
 
+    /// Idempotent: avoids rewriting `collectionBehavior` on every keep-alive
+    /// tick, which can make WindowServer re-evaluate Space membership mid-use.
     public static func apply(to window: NSWindow) {
-        window.level = level
-        window.collectionBehavior = collectionBehavior
-        window.hidesOnDeactivate = false
+        if window.level != level { window.level = level }
+        let target = collectionBehavior
+        if window.collectionBehavior != target { window.collectionBehavior = target }
+        if window.hidesOnDeactivate { window.hidesOnDeactivate = false }
     }
 
     /// Lift a standalone window (e.g. a call popup) onto the overlay Space tier
     /// when overlay mode is active, without changing its `hidesOnDeactivate`.
     public static func applyIfActive(to window: NSWindow) {
         guard isActive else { return }
-        window.level = level
-        window.collectionBehavior = collectionBehavior
+        if window.level != level { window.level = level }
+        let target = collectionBehavior
+        if window.collectionBehavior != target { window.collectionBehavior = target }
+    }
+
+    /// Lift an alert or utility progress panel *above* `.screenSaver` overlays
+    /// and onto the active fullscreen Space whenever overlay mode is active.
+    public static func applyModalIfActive(to window: NSWindow, alwaysLift: Bool = false) {
+        guard isActive || alwaysLift else { return }
+        if window.level != modalLevel { window.level = modalLevel }
+        let target = collectionBehavior
+        if window.collectionBehavior != target { window.collectionBehavior = target }
+        if window.hidesOnDeactivate { window.hidesOnDeactivate = false }
     }
 }
 
@@ -65,18 +96,25 @@ public final class ChipMenuLift: NSObject, NSMenuDelegate {
     }
 
     public static func elevateOpenMenus() {
-        let target = NSWindow.Level(rawValue: PlumeOverlay.level.rawValue + 1)
-        for window in NSApp.windows {
-            let lvl = window.level.rawValue
-            // Default menu / submenu windows; also catch private NSMenu subclasses.
-            if lvl == NSWindow.Level.popUpMenu.rawValue
-                || lvl == NSWindow.Level.tornOffMenu.rawValue
-                || window.className.contains("Menu") {
-                window.level = target
-                window.collectionBehavior = PlumeOverlay.collectionBehavior
-                window.hidesOnDeactivate = false
-                window.orderFrontRegardless()
-            }
+        let target = PlumeOverlay.modalLevel
+        let behavior = PlumeOverlay.collectionBehavior
+        for window in NSApp.windows where isTrackingMenuWindow(window) {
+            if window.level != target { window.level = target }
+            if window.collectionBehavior != behavior { window.collectionBehavior = behavior }
+            if window.hidesOnDeactivate { window.hidesOnDeactivate = false }
+            window.orderFrontRegardless()
         }
+    }
+
+    /// Match AppKit popup/submenu tracking windows without touching unrelated
+    /// windows whose class name happens to contain "Menu".
+    public static func isTrackingMenuWindow(_ window: NSWindow) -> Bool {
+        let lvl = window.level.rawValue
+        if lvl == NSWindow.Level.popUpMenu.rawValue
+            || lvl == NSWindow.Level.tornOffMenu.rawValue {
+            return true
+        }
+        let name = window.className
+        return name.contains("MenuWindow") || name.contains("ContextMenu")
     }
 }

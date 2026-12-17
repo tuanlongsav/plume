@@ -127,6 +127,13 @@ extension InjectedScript {
         // preview IS message content: it is shown in the picker and searched
         // there, and it never leaves the machine. Collapsed bubbles still show
         // no message text — that is what the chat heads are for.
+        function plumeRowName(firstLine, link) {
+            // Fall back to the link's accessible name when innerText is empty
+            // (virtualised row); for a 1:1 chat the first comma-segment is the name.
+            var raw = firstLine || ((link && link.getAttribute('aria-label')) || '').split(',')[0];
+            return String(raw || '').trim().slice(0, 60);
+        }
+
         window.__plumeConvList = function (limit) {
             var out = [];
             try {
@@ -158,12 +165,7 @@ extension InjectedScript {
                             }
                         }
                     } catch (e) {}
-                    if (!label) {
-                        // innerText empty (virtualised row): fall back to the
-                        // accessible name, which for a 1:1 chat is just a name.
-                        label = (link.getAttribute('aria-label') || '').split(',')[0];
-                    }
-                    label = String(label).trim().slice(0, 60);
+                    label = plumeRowName(label, link);
 
                     var unread = plumeRowUnread(r, preview);
                     out.push({
@@ -223,14 +225,16 @@ extension InjectedScript {
         // keeps WebKit's own menu.
         document.addEventListener("contextmenu", function (e) {
             try {
+                // Popup windows (calls, etc.) never open the sidebar delete menu;
+                // leave WebKit's native context menu intact there.
+                if (window.opener != null) return;
                 var row = e.target && e.target.closest && e.target.closest('[role="row"]');
                 if (!row || plumeListRows().indexOf(row) === -1) return;
                 var link = row.querySelector('a[role="link"][href]');
-                var name = plumeRowLines(row)[0]
-                    || (link.getAttribute('aria-label') || '').split(',')[0];
+                var name = plumeRowName(plumeRowLines(row)[0], link);
                 e.preventDefault();
                 e.stopPropagation();
-                post("rowMenu", { href: link.href, name: String(name).trim().slice(0, 60) });
+                post("rowMenu", { href: link.href, name: name });
             } catch (err) {}
         }, true);
     """#

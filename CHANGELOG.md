@@ -4,6 +4,21 @@ Mỗi bản phát hành có một mục `## X.Y — YYYY-MM-DD`. `Scripts/releas
 lấy phần dưới tiêu đề đó làm release notes, và app hiện nó trong hộp thoại
 cập nhật — viết cho người dùng, bằng tiếng Việt.
 
+## 1.5 — 2026-12-17
+
+- Sửa triệt để lỗi cửa sổ chat bong bóng thỉnh thoảng không hiện hoặc tự đóng
+  lại khi dùng trên ứng dụng đang mở toàn màn hình; bấm biểu tượng Plume trên
+  Dock hoặc thông báo mới luôn đưa bong bóng và cửa sổ chat lên đúng Space.
+- Giảm mạnh số lần đánh thức CPU và lượng RAM ở chế độ bong bóng: dừng quét
+  chuột 30 Hz khi đứng yên, thu nhỏ ảnh đại diện về đúng cỡ hiển thị theo bộ
+  nhớ đệm LRU, tối ưu hoạt hình 120 Hz và giảm việc đọc lại bố cục trang web.
+- Trình xem PDF xếp cửa sổ mới đúng hướng, không mở trùng cùng một tệp, tìm
+  kiếm và lưu bản sao mượt hơn, tự dọn tệp tạm khi đóng.
+- Sửa các lỗi lặt vặt: nút thông báo mở lại cửa sổ đang thu nhỏ, số chưa đọc
+  không bị xoá nhầm khi tên người gửi chứa "Facebook"/"Messenger", cửa sổ gọi
+  tải được tệp đính kèm, và cập nhật phần mềm kiểm tra chữ ký/giải nén ở nền
+  mà không làm khựng giao diện.
+
 ## 1.4 — 2026-11-26
 
 - Sắp xếp lại mã nguồn bên trong thành các phần riêng (cửa sổ chat, bong

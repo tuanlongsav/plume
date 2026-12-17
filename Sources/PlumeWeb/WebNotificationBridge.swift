@@ -12,6 +12,9 @@ final class WebNotificationBridge: NSObject {
     private weak var pageBridge: MessengerPageBridge?
     private(set) var badgeCount = 0
     private var zeroRecheck: DispatchWorkItem?
+    /// Monotonic token so a slow `__plumeUnreadCount` reply from an earlier
+    /// refresh cannot overwrite a newer result.
+    private var badgeRefreshGeneration: UInt64 = 0
 
     /// Forwarded when the user right-clicks a chat row in the main sidebar.
     var onRowMenu: (([String: Any]) -> Void)?
@@ -36,6 +39,9 @@ final class WebNotificationBridge: NSObject {
 
     func updateBadgeFromTitle(_ title: String?) {
         guard ThreadURL.site(of: webView?.url) == .facebook else {
+            badgeRefreshGeneration &+= 1
+            zeroRecheck?.cancel()
+            zeroRecheck = nil
             // A title with no count (Messenger's "An sent you a message"
             // flash) keeps the last one; read as zero it blanked the badge
             // on every flash.
@@ -50,20 +56,35 @@ final class WebNotificationBridge: NSObject {
     /// and out of it. So there the title (or a message notification) is only
     /// the trigger: count unread chats in the list, on demand, no timer.
     private func refreshFacebookBadge(confirmingZero: Bool = false) {
+        // Don't scan the DOM on Facebook feed/profile pages outside /messages/.
+        guard ThreadURL.isMessagesSurface(webView?.url) else {
+            badgeRefreshGeneration &+= 1
+            zeroRecheck?.cancel()
+            zeroRecheck = nil
+            return
+        }
+        badgeRefreshGeneration &+= 1
+        let gen = badgeRefreshGeneration
+        if !confirmingZero {
+            zeroRecheck?.cancel()
+            zeroRecheck = nil
+        }
         pageBridge?.fetchUnreadCount { [weak self] count in
-            guard let self, let n = count else { return }
+            guard let self, gen == self.badgeRefreshGeneration, let n = count else { return }
             if n == 0, self.badgeCount > 0, !confirmingZero {
                 // A list in the middle of re-rendering reads as empty. Look
                 // once more before clearing a badge the user has not seen go.
                 self.zeroRecheck?.cancel()
                 let work = DispatchWorkItem { [weak self] in
-                    self?.refreshFacebookBadge(confirmingZero: true)
+                    guard let self, gen == self.badgeRefreshGeneration else { return }
+                    self.refreshFacebookBadge(confirmingZero: true)
                 }
                 self.zeroRecheck = work
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
                 return
             }
             self.zeroRecheck?.cancel()
+            self.zeroRecheck = nil
             self.setBadge(n)
         }
     }

@@ -88,6 +88,7 @@ public final class ChatBubbleController: NSObject, OverlayHost {
         physics.onCardRedocked = { [weak self] in self?.cardCoordinator.markRedockedAfterDrag() }
         physics.onWake = { [weak self] in self?.wake() }
         physics.onResetForeignScreenTicks = { [weak self] in self?.monitor.resetForeignScreenTicks() }
+        physics.onDragStateChanged = { [weak self] in self?.monitor.refreshCadence() }
 
         cardCoordinator.onPromoteOverlayStack = { [weak self] in self?.promoteOverlayStack() }
         cardCoordinator.onScheduleOverlayPromote = { [weak self] expandedOnly in
@@ -112,6 +113,9 @@ public final class ChatBubbleController: NSObject, OverlayHost {
         }
         cardCoordinator.onOrderBubblesFront = { [weak self] in
             self?.physics.store.heads.forEach { $0.panel.orderFrontRegardless() }
+        }
+        cardCoordinator.isPointerOverCardOrChain = { [weak self] in
+            self?.isPointerOverCardOrChain() ?? false
         }
 
         monitor.isDragging = { [weak self] in self?.physics.dragging ?? false }
@@ -139,7 +143,7 @@ public final class ChatBubbleController: NSObject, OverlayHost {
                 self.wake()
             }
         }
-        monitor.onOverlayKeepAlive = { [weak self] in self?.promoteOverlayStack() }
+        monitor.onOverlayKeepAlive = { [weak self] in self?.keepAliveOverlayIfNeeded() }
 
         chipMenu.onExitBubbleMode = { [weak self] in self?.onExitBubbleMode?() }
         chipMenu.onPickLimit = { [weak self] limit in
@@ -153,7 +157,7 @@ public final class ChatBubbleController: NSObject, OverlayHost {
         }
         chipMenu.onPickFollowDisplay = { [weak self] follow in
             Preferences.bubbleFollowActiveDisplay = follow
-            self?.monitor.resetForeignScreenTicks()
+            self?.refreshDisplayFollowPreference()
         }
     }
 
@@ -401,11 +405,38 @@ public final class ChatBubbleController: NSObject, OverlayHost {
     /// away if it is open, else unfold it on the conversation the page is on
     /// (or the list). Never the main window: it is hidden on purpose here.
     public func toggleCardFromShortcut() {
-        if cardCoordinator.isExpanded, cardCoordinator.card.isVisible {
+        if BubbleCardVisibility.shouldToggleCollapse(
+            toggle: true,
+            isExpanded: cardCoordinator.isExpanded,
+            isVisible: cardCoordinator.card.isVisible,
+            isOnActiveSpace: cardCoordinator.card.isOnActiveSpace,
+            alphaValue: cardCoordinator.card.alphaValue,
+            isSameTarget: true
+        ) {
             cardCoordinator.collapse()
             return
         }
         openResolvedThread(ThreadURL.canonical(from: pageBridge.webView.url))
+    }
+
+    /// Re-surface bubbles (and the expanded card, if open) onto the current
+    /// Space when the user clicks Plume's Dock icon while in bubble mode.
+    public func resurfaceForReopen() {
+        guard !physics.store.isEmpty else { return }
+        promoteOverlayStack(forceReattach: true)
+        if cardCoordinator.isExpanded {
+            cardCoordinator.card.makeKey()
+            physics.store.heads.forEach { $0.panel.orderFrontRegardless() }
+        }
+        wake()
+    }
+
+    private var isPickerVisibleOnActiveSpace: Bool {
+        cardCoordinator.isExpanded
+            && cardCoordinator.showingPicker
+            && cardCoordinator.card.isVisible
+            && cardCoordinator.card.isOnActiveSpace
+            && cardCoordinator.card.alphaValue > 0.5
     }
 
     /// A native notification was clicked. `activate` replays the click in the
@@ -417,9 +448,11 @@ public final class ChatBubbleController: NSObject, OverlayHost {
             guard let self else { return }
             guard known else {
                 // The page has forgotten it (reloaded since): offer the list.
-                if !(self.cardCoordinator.isExpanded && self.cardCoordinator.showingPicker) {
+                if !self.isPickerVisibleOnActiveSpace {
                     self.physics.store.lastOpenedIndex = 0
-                    self.cardCoordinator.open(nil)
+                    self.cardCoordinator.open(nil, toggle: false)
+                } else {
+                    self.cardCoordinator.focusAlreadyOpenCard()
                 }
                 return
             }
@@ -437,21 +470,28 @@ public final class ChatBubbleController: NSObject, OverlayHost {
         }
         guard !physics.store.isEmpty else { return }
         guard let thread = now else {
-            if !(cardCoordinator.isExpanded && cardCoordinator.showingPicker) {
+            if !isPickerVisibleOnActiveSpace {
                 physics.store.lastOpenedIndex = 0
-                cardCoordinator.open(nil)
+                cardCoordinator.open(nil, toggle: false)
+            } else {
+                cardCoordinator.focusAlreadyOpenCard()
             }
             return
         }
-        // Already showing it: `open` would read that as "same bubble twice"
-        // and fold the card away.
-        if cardCoordinator.isExpanded, cardCoordinator.card.isVisible, !cardCoordinator.showingPicker {
+        // Only take the lightweight focus path when the card is already visible
+        // on the active Space; otherwise route through `openResolvedThread`
+        // (`toggle: false`) so display adoption, Space re-attach and resignKey
+        // grace window all run cleanly.
+        if cardCoordinator.isExpanded,
+           !cardCoordinator.showingPicker,
+           cardCoordinator.card.isVisible,
+           cardCoordinator.card.isOnActiveSpace,
+           cardCoordinator.card.alphaValue > 0.5 {
             if let i = physics.store.index(forID: ThreadURL.id(from: thread)) {
                 physics.store.lastOpenedIndex = i
                 wake()
             }
-            promoteOverlayStack()
-            cardCoordinator.card.makeKey()
+            cardCoordinator.focusAlreadyOpenCard()
             return
         }
         openResolvedThread(thread)
@@ -483,12 +523,54 @@ public final class ChatBubbleController: NSObject, OverlayHost {
         return hypot(screenPoint.x - c.x, screenPoint.y - c.y) <= r
     }
 
+    private func isPointerOverCardOrChain() -> Bool {
+        let p = NSEvent.mouseLocation
+        if cardCoordinator.card.isVisible,
+           cardCoordinator.card.frame.insetBy(dx: -8, dy: -8).contains(p) {
+            return true
+        }
+        for head in physics.store.heads {
+            let f = head.panel.frame
+            let r = max(head.diameter, Chain.base) / 2 + 10
+            if hypot(p.x - f.midX, p.y - f.midY) <= r { return true }
+        }
+        return false
+    }
+
+    /// Re-evaluate the adaptive poll timer when the follow-active-display
+    /// preference changes from either the app chip or the Window menu.
+    public func refreshDisplayFollowPreference() {
+        monitor.resetForeignScreenTicks()
+        monitor.refreshCadence()
+    }
+
     @objc private func screensChanged() {
-        guard !physics.store.isEmpty, !NSScreen.screens.isEmpty else { return }
+        screens.invalidateCache()
+        monitor.refreshCadence()
+        guard !physics.store.isEmpty, screens.hasScreens else { return }
         physics.anchorTarget = physics.clampedAnchor(physics.anchorTarget, index: physics.store.anchorIndex)
         if cardCoordinator.card.isVisible { cardCoordinator.keepCardOnScreen() }
         promoteOverlayStack()
         wake()
+    }
+
+    /// Idle keep-alive: zero WindowServer IPC when every head (and the expanded
+    /// card) is already visible on the active Space.
+    private func keepAliveOverlayIfNeeded() {
+        var needsPromote = false
+        if cardCoordinator.isExpanded
+            && (!cardCoordinator.card.isVisible || !cardCoordinator.card.isOnActiveSpace) {
+            needsPromote = true
+        }
+        if !needsPromote {
+            for head in physics.store.heads where !head.panel.isVisible || !head.panel.isOnActiveSpace {
+                needsPromote = true
+                break
+            }
+        }
+        if needsPromote {
+            promoteOverlayStack()
+        }
     }
 
     @objc private func activeSpaceChanged() {
@@ -496,29 +578,43 @@ public final class ChatBubbleController: NSObject, OverlayHost {
         scheduleOverlayPromote()
     }
 
-    /// Pin card + heads above fullscreen app content. Bubbles stay above the
-    /// card so the docked row remains clickable.
-    private func promoteOverlayStack() {
+    /// Pin card + heads above fullscreen app content. When a window was left
+    /// stranded on another Space (`isVisible && !isOnActiveSpace`), order it
+    /// out before re-ordering in so WindowServer attaches it to the active
+    /// fullscreen Space. Bubbles stay above the card so the docked row remains clickable.
+    private func promoteOverlayStack(forceReattach: Bool = false) {
         let card = cardCoordinator.card
         let tether = cardCoordinator.tether
-        PlumeOverlay.apply(to: card)
-        PlumeOverlay.apply(to: tether)
-        for head in physics.store.heads {
-            PlumeOverlay.apply(to: head.panel)
-        }
-        if card.isVisible || cardCoordinator.isExpanded {
+        if cardCoordinator.isExpanded {
+            cardCoordinator.reattachToActiveSpaceIfNeeded(force: forceReattach)
+            PlumeOverlay.apply(to: card)
             card.orderFrontRegardless()
+        } else if card.isVisible {
+            PlumeOverlay.apply(to: card)
         }
         if tether.isVisible {
+            if forceReattach
+                || BubbleCardVisibility.needsSpaceReattach(isVisible: true,
+                                                           isOnActiveSpace: tether.isOnActiveSpace) {
+                tether.orderOut(nil)
+            }
+            PlumeOverlay.apply(to: tether)
             tether.orderFrontRegardless()
         }
         for head in physics.store.heads {
+            if head.panel.isVisible
+                && (forceReattach
+                    || BubbleCardVisibility.needsSpaceReattach(isVisible: true,
+                                                               isOnActiveSpace: head.panel.isOnActiveSpace)) {
+                head.panel.orderOut(nil)
+            }
+            PlumeOverlay.apply(to: head.panel)
             head.panel.orderFrontRegardless()
         }
     }
 
     private func scheduleOverlayPromote(whileExpandedOnly: Bool = false) {
-        overlayPromoteLadder.schedule(delays: [0.0, 0.05, 0.2, 0.5, 1.0, 2.0]) { [weak self] _ in
+        overlayPromoteLadder.schedule(delays: [0.0, 0.08, 0.25, 0.6, 1.2]) { [weak self] _ in
             guard let self, !self.physics.store.isEmpty else { return }
             if whileExpandedOnly, !self.cardCoordinator.isExpanded { return }
             self.promoteOverlayStack()
@@ -559,7 +655,7 @@ public final class ChatBubbleController: NSObject, OverlayHost {
     }
 
     private func tick(now: CFTimeInterval, nominal: CFTimeInterval) {
-        guard !physics.store.isEmpty, !NSScreen.screens.isEmpty else { park(); return }
+        guard !physics.store.isEmpty, screens.hasScreens else { park(); return }
 
         let raw = lastFrame == 0 ? nominal : now - lastFrame
         lastFrame = now

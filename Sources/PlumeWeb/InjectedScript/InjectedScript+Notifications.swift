@@ -15,11 +15,13 @@ extension InjectedScript {
             return {
                 shown: function (tag, id) {
                     var key = String(tag || "");
-                    if (!key) return;
+                    if (!key) return undefined;
+                    var prev = owners.get(key);
                     // Re-inserted, so Map order is least recently shown first.
                     owners.delete(key);
                     owners.set(key, id);
                     while (owners.size > MAX) owners.delete(owners.keys().next().value);
+                    return prev;
                 },
                 // A tag no longer in the table closes as it always did.
                 closes: function (tag, id) {
@@ -48,6 +50,8 @@ extension InjectedScript {
             options = options || {};
             const id = ++seq;
             this._id = id;
+            this._closed = false;
+            this._listeners = { click: [], close: [], error: [], show: [] };
             this.title = title;
             this.body = options.body || "";
             this.icon = options.icon || "";
@@ -57,6 +61,10 @@ extension InjectedScript {
             this.onclose = null;
             this.onerror = null;
             this.onshow = null;
+            const replaced = tags.shown(this.tag, id);
+            if (replaced !== undefined && replaced !== id) {
+                live.delete(replaced);
+            }
             live.set(id, this);
             // Evict the oldest entries if the page never calls close().
             // Map preserves insertion order, so the first key is the oldest.
@@ -65,7 +73,6 @@ extension InjectedScript {
                 if (oldest === undefined) break;
                 live.delete(oldest);
             }
-            tags.shown(this.tag, id);
             post("notify", {
                 id: id,
                 title: String(title || ""),
@@ -74,28 +81,62 @@ extension InjectedScript {
                 // the same thread replaces the last one (and close() finds it).
                 tag: String(this.tag || "")
             });
-            // Fire onshow after the caller has had a chance to assign it
-            // (the spec delivers it asynchronously, not from the constructor).
+            // Fire onshow / show listeners after the caller has had a chance to
+            // attach them (the spec delivers it asynchronously).
             const self = this;
             setTimeout(function () {
-                if (typeof self.onshow === "function") {
-                    try { self.onshow(); } catch (e) {}
-                }
+                if (!self._closed) self._dispatch("show");
             }, 0);
         };
+        NativeNotification.prototype._dispatch = function (type) {
+            const ev = {
+                type: type,
+                target: this,
+                currentTarget: this,
+                preventDefault: function () {},
+                stopPropagation: function () {}
+            };
+            const handler = this["on" + type];
+            if (typeof handler === "function") {
+                try { handler.call(this, ev); } catch (e) {}
+            }
+            const list = this._listeners && this._listeners[type];
+            if (!list || !list.length) return;
+            const snapshot = list.slice();
+            for (let i = 0; i < snapshot.length; i++) {
+                const entry = snapshot[i];
+                if (entry.once) this.removeEventListener(type, entry.fn);
+                try { entry.fn.call(this, ev); } catch (e) {}
+            }
+        };
         NativeNotification.prototype.close = function () {
+            if (this._closed) return;
+            this._closed = true;
             live.delete(this._id);
-            // A newer notification with this tag owns the banner now.
-            if (!tags.closes(this.tag, this._id)) return;
-            post("notifyClose", { id: this._id, tag: String(this.tag || "") });
+            // A newer notification with this tag owns the banner now; still
+            // dispatch the close event to this instance's listeners.
+            if (tags.closes(this.tag, this._id)) {
+                post("notifyClose", { id: this._id, tag: String(this.tag || "") });
+            }
+            this._dispatch("close");
         };
-        NativeNotification.prototype.addEventListener = function (type, cb) {
-            if (type === "click") this.onclick = cb;
-            else if (type === "close") this.onclose = cb;
-            else if (type === "show") this.onshow = cb;
-            else if (type === "error") this.onerror = cb;
+        NativeNotification.prototype.addEventListener = function (type, cb, opts) {
+            if (typeof cb !== "function") return;
+            const list = this._listeners && this._listeners[type];
+            if (!list) return;
+            for (let i = 0; i < list.length; i++) {
+                if (list[i].fn === cb) return;
+            }
+            const once = !!(opts && typeof opts === "object" && opts.once);
+            list.push({ fn: cb, once: once });
         };
-        NativeNotification.prototype.removeEventListener = function () {};
+        NativeNotification.prototype.removeEventListener = function (type, cb) {
+            const list = this._listeners && this._listeners[type];
+            if (!list) return;
+            for (let i = list.length - 1; i >= 0; i--) {
+                if (list[i].fn === cb) list.splice(i, 1);
+            }
+        };
         NativeNotification.requestPermission = function (cb) {
             const result = "granted";
             if (typeof cb === "function") cb(result);
@@ -120,11 +161,8 @@ extension InjectedScript {
         window.__plumeActivateNotification = function (id) {
             const n = live.get(id);
             if (!n) { return false; }
-            const ev = { type: "click", target: n, preventDefault: function () {}, stopPropagation: function () {} };
             try { window.focus(); } catch (e) {}
-            if (typeof n.onclick === "function") {
-                try { n.onclick(ev); } catch (e) {}
-            }
+            n._dispatch("click");
             return true;
         };
 

@@ -43,6 +43,7 @@ public final class AttachmentDownloadManager: NSObject, WKDownloadDelegate {
     /// for the download's lifetime.
     private var activeDownloads: Set<WKDownload> = []
     private var downloadDestinations: [WKDownload: URL] = [:]
+    private var downloadSourceKeys: [WKDownload: String] = [:]
     /// Delays the (undimmed) download progress pill so instant downloads — the
     /// common case — don't flash it.
     private var downloadLoadingWork: DispatchWorkItem?
@@ -94,17 +95,19 @@ public final class AttachmentDownloadManager: NSObject, WKDownloadDelegate {
         let name = leaf.isEmpty ? "attachment" : leaf
         let dest = dir.appendingPathComponent(name)
         downloadDestinations[download] = dest
+        downloadSourceKeys[download] = Self.sourceKey(for: download, response: response, filename: name)
         completionHandler(dest)
     }
 
     public func downloadDidFinish(_ download: WKDownload) {
         let dest = downloadDestinations[download]
+        let sourceKey = downloadSourceKeys.removeValue(forKey: download)
         activeDownloads.remove(download)
         downloadDestinations[download] = nil
         downloadEnded()
         guard let url = dest else { return }
         if url.pathExtension.lowercased() == "pdf" {
-            PDFViewerWindowController.open(url)                   // native in-app viewer
+            PDFViewerWindowController.open(url, sourceKey: sourceKey)   // native in-app viewer
         } else {
             // Revealing the temp copy looked like a finished download, but
             // `clearDownloadCache` deletes it at the next launch. Keep the file
@@ -115,14 +118,37 @@ public final class AttachmentDownloadManager: NSObject, WKDownloadDelegate {
     }
 
     public func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
-        let filename = downloadDestinations[download]?.lastPathComponent
+        let dest = downloadDestinations[download]
+        let filename = dest?.lastPathComponent
         activeDownloads.remove(download)
         downloadDestinations[download] = nil
+        downloadSourceKeys[download] = nil
         downloadEnded()   // clears the progress pill once no download remains
+        if let dir = dest?.deletingLastPathComponent() {
+            DispatchQueue.global(qos: .utility).async {
+                try? FileManager.default.removeItem(at: dir)
+            }
+        }
         // A superseded download (another attachment click) cancels this one —
         // not worth surfacing. Everything else failed a user-requested open.
         if (error as NSError).code == NSURLErrorCancelled { return }
         notifyDownloadFailed(filename)
+    }
+
+    /// Stable per-attachment key for deduplicating repeated clicks on the same
+    /// PDF (strips expiring CDN signature query params like `oh`/`oe`).
+    private static func sourceKey(for download: WKDownload,
+                                  response: URLResponse,
+                                  filename: String) -> String {
+        if let url = response.url ?? download.originalRequest?.url {
+            var parts = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            parts?.query = nil
+            parts?.fragment = nil
+            if let base = parts?.string, !base.isEmpty {
+                return "\(base)|\(filename)"
+            }
+        }
+        return filename
     }
 
     private func notifyDownloadFailed(_ filename: String?) {

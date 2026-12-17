@@ -92,7 +92,6 @@ final class BubbleChipView: NSView {
         // On shadowHost, not inside `circle`: the circle masks to its bounds, so
         // a badge parked at the square's corner would be drawn as a crescent.
         badge.wantsLayer = true
-        badge.layer?.backgroundColor = NSColor.systemRed.cgColor
         badge.layer?.borderWidth = 2
         badge.isHidden = true
         shadowHost.addSubview(badge)
@@ -160,6 +159,7 @@ final class BubbleChipView: NSView {
                 ? Theme.accent
                 : NSColor.controlAccentColor.blended(withFraction: 0.45, of: .black)
                     ?? .systemBlue).cgColor
+            badge.layer?.backgroundColor = NSColor.systemRed.cgColor
             badge.layer?.borderColor = NSColor.windowBackgroundColor.cgColor
         }
     }

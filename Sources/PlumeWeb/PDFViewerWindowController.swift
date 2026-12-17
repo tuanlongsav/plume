@@ -49,33 +49,74 @@ public final class PDFViewerWindowController: NSWindowController {
     /// themselves in `windowWillClose(_:)`. Nothing else retains them.
     private static var registry: [PDFViewerWindowController] = []
 
-    /// The last window frame we placed, used to cascade subsequent windows so
-    /// two PDFs don't open exactly on top of each other.
-    private static var lastCascadePoint = NSPoint(x: 0, y: 0)
+    /// Step applied between consecutive PDF windows (right and down, in pt).
+    public static let cascadeOffset: CGFloat = 26
 
-    /// Open (or, if already open for this file, just focus) a viewer for `url`.
-    /// Returns the controller in case the caller wants it; safe to ignore.
+    /// The last window top-left we placed, used to cascade subsequent windows
+    /// so two PDFs don't open exactly on top of each other.
+    private static var lastCascadeTopLeft: NSPoint?
+
+    /// Pure cascade placement: for the first window (`lastTopLeft == nil`)
+    /// returns the window's true top-left (`minX`, `maxY`); for subsequent
+    /// windows steps right and down by `cascadeOffset` in AppKit coordinates.
+    public static func nextCascadeTopLeft(lastTopLeft: NSPoint?, windowFrame: NSRect) -> NSPoint {
+        guard let last = lastTopLeft else {
+            return NSPoint(x: windowFrame.minX, y: windowFrame.maxY)
+        }
+        return NSPoint(x: last.x + cascadeOffset, y: last.y - cascadeOffset)
+    }
+
+    /// Open (or, if already open for this file or attachment source, just
+    /// focus) a viewer for `url`. Returns the controller in case the caller
+    /// wants it; safe to ignore.
     @discardableResult
-    public static func open(_ url: URL) -> PDFViewerWindowController {
-        // Re-focus an existing window for the same file instead of duplicating.
+    public static func open(_ url: URL, sourceKey: String? = nil) -> PDFViewerWindowController {
+        let canonical = url.standardizedFileURL
+        // Re-focus an existing window for the same file or source attachment
+        // instead of duplicating.
         if let existing = registry.first(where: {
-            $0.fileURL.standardizedFileURL == url.standardizedFileURL
+            $0.fileURL.standardizedFileURL == canonical
+                || (sourceKey != nil && $0.sourceKey == sourceKey)
         }) {
+            if existing.fileURL.standardizedFileURL != canonical {
+                removeTempDownloadIfCached(canonical)
+            }
             existing.window?.makeKeyAndOrderFront(nil)
             NSApp.plumeActivate()
             return existing
         }
 
-        let controller = PDFViewerWindowController(fileURL: url)
+        let controller = PDFViewerWindowController(fileURL: url, sourceKey: sourceKey)
         registry.append(controller)
         controller.showWindow(nil)
         NSApp.plumeActivate()
         return controller
     }
 
+    /// Per-download temp subfolder directly under `AttachmentDownloadManager.downloadsDir`,
+    /// or nil when `fileURL` lives outside the throwaway cache.
+    private static func tempDownloadParentIfCached(_ fileURL: URL) -> URL? {
+        let cacheRoot = AttachmentDownloadManager.downloadsDir.standardizedFileURL.path
+        let prefix = cacheRoot.hasSuffix("/") ? cacheRoot : cacheRoot + "/"
+        let parent = fileURL.standardizedFileURL.deletingLastPathComponent()
+        guard parent.path.hasPrefix(prefix),
+              parent.deletingLastPathComponent().path == cacheRoot else {
+            return nil
+        }
+        return parent
+    }
+
+    private static func removeTempDownloadIfCached(_ fileURL: URL) {
+        guard let dir = tempDownloadParentIfCached(fileURL) else { return }
+        DispatchQueue.global(qos: .utility).async {
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
+
     // MARK: - Stored state
 
     public let fileURL: URL
+    private let sourceKey: String?
     private let pdfView = FindablePDFView()
 
     /// Search field lives in a hidden accessory bar toggled by Cmd+F
@@ -85,11 +126,18 @@ public final class PDFViewerWindowController: NSWindowController {
     private var findBarHeight: NSLayoutConstraint!
     private var searchMatches: [PDFSelection] = []
     private var currentMatchIndex = -1
+    private var isSearching = false
+    private var searchGeneration: UInt64 = 0
+    /// Tracks background Save-a-Copy operations so `windowWillClose` defers
+    /// deleting the cached temp PDF until copying finishes.
+    private var pendingSaveCount = 0
+    private var deferredCleanupDir: URL?
 
     // MARK: - Init
 
-    public init(fileURL: URL) {
+    public init(fileURL: URL, sourceKey: String? = nil) {
         self.fileURL = fileURL
+        self.sourceKey = sourceKey
 
         // Sensible default size; centred-then-cascaded below.
         let content = NSRect(x: 0, y: 0, width: 800, height: 900)
@@ -118,14 +166,13 @@ public final class PDFViewerWindowController: NSWindowController {
     // MARK: - Window placement
 
     private func cascadeWindow(_ window: NSWindow) {
-        if Self.lastCascadePoint == .zero {
-            window.center()
-            Self.lastCascadePoint = window.frame.origin
+        if let last = Self.lastCascadeTopLeft {
+            let target = Self.nextCascadeTopLeft(lastTopLeft: last, windowFrame: window.frame)
+            _ = window.cascadeTopLeft(from: target)
+            Self.lastCascadeTopLeft = NSPoint(x: window.frame.minX, y: window.frame.maxY)
         } else {
-            // cascadeTopLeft returns the next point to use.
-            let topLeft = NSPoint(x: Self.lastCascadePoint.x + 26,
-                                  y: Self.lastCascadePoint.y - 26)
-            Self.lastCascadePoint = window.cascadeTopLeft(from: topLeft)
+            window.center()
+            Self.lastCascadeTopLeft = Self.nextCascadeTopLeft(lastTopLeft: nil, windowFrame: window.frame)
         }
     }
 
@@ -220,6 +267,7 @@ public final class PDFViewerWindowController: NSWindowController {
             showFailurePlaceholder()
             return
         }
+        document.delegate = self
         pdfView.document = document
     }
 
@@ -261,23 +309,38 @@ public final class PDFViewerWindowController: NSWindowController {
         panel.allowedContentTypes = [.pdf]
         panel.beginSheetModal(for: window) { [weak self] response in
             guard response == .OK, let self, let dest = panel.url else { return }
-            do {
-                let fm = FileManager.default
-                if fm.fileExists(atPath: dest.path) {
-                    // Copy first, then swap it in: deleting the old file up
-                    // front lost it whenever the copy then failed.
-                    let scratch = try fm.url(for: .itemReplacementDirectory,
-                                             in: .userDomainMask,
-                                             appropriateFor: dest, create: true)
-                    defer { try? fm.removeItem(at: scratch) }
-                    let staged = scratch.appendingPathComponent(dest.lastPathComponent)
-                    try fm.copyItem(at: self.fileURL, to: staged)
-                    _ = try fm.replaceItemAt(dest, withItemAt: staged)
-                } else {
-                    try fm.copyItem(at: self.fileURL, to: dest)
+            let source = self.fileURL
+            self.pendingSaveCount += 1
+            DispatchQueue.global(qos: .userInitiated).async {
+                var copyError: Error?
+                do {
+                    let fm = FileManager.default
+                    if fm.fileExists(atPath: dest.path) {
+                        // Copy first, then swap it in: deleting the old file up
+                        // front lost it whenever the copy then failed.
+                        let scratch = try fm.url(for: .itemReplacementDirectory,
+                                                 in: .userDomainMask,
+                                                 appropriateFor: dest, create: true)
+                        defer { try? fm.removeItem(at: scratch) }
+                        let staged = scratch.appendingPathComponent(dest.lastPathComponent)
+                        try fm.copyItem(at: source, to: staged)
+                        _ = try fm.replaceItemAt(dest, withItemAt: staged)
+                    } else {
+                        try fm.copyItem(at: source, to: dest)
+                    }
+                } catch {
+                    copyError = error
                 }
-            } catch {
-                self.showError(error)
+                DispatchQueue.main.async {
+                    self.pendingSaveCount -= 1
+                    if self.pendingSaveCount == 0, let dir = self.deferredCleanupDir {
+                        self.deferredCleanupDir = nil
+                        DispatchQueue.global(qos: .utility).async {
+                            try? FileManager.default.removeItem(at: dir)
+                        }
+                    }
+                    if let copyError { self.showError(copyError) }
+                }
             }
         }
     }
@@ -293,16 +356,21 @@ public final class PDFViewerWindowController: NSWindowController {
     /// Invoked by the toolbar's Find button. Cmd+F is handled locally by
     /// `FindablePDFView`; opens our in-window find bar.
     @objc public func performFindPanelAction(_ sender: Any?) {
+        guard pdfView.document != nil, !pdfView.isHidden else { return }
         showFindBar()
     }
 
     private func showFindBar() {
+        guard pdfView.document != nil, !pdfView.isHidden else { return }
         findBar.isHidden = false
         findBarHeight.constant = 40
         window?.makeFirstResponder(searchField)
     }
 
     @objc private func hideFindBar() {
+        searchGeneration &+= 1
+        isSearching = false
+        pdfView.document?.cancelFindString()
         findBar.isHidden = true
         findBarHeight.constant = 0
         pdfView.highlightedSelections = nil
@@ -314,17 +382,18 @@ public final class PDFViewerWindowController: NSWindowController {
     @objc private func performFind(_ sender: Any?) {
         guard let document = pdfView.document else { return }
         let query = searchField.stringValue
+        searchGeneration &+= 1
+        isSearching = false
+        document.cancelFindString()
         pdfView.highlightedSelections = nil
         searchMatches = []
         currentMatchIndex = -1
 
         guard !query.isEmpty else { return }
-        // Synchronous find across the whole document. For very large PDFs you
-        // could switch to document.beginFindString(_:withOptions:) which reports
-        // matches asynchronously via .PDFDocumentDidFindMatch.
-        searchMatches = document.findString(query, withOptions: [.caseInsensitive])
-        pdfView.highlightedSelections = searchMatches.isEmpty ? nil : searchMatches
-        if !searchMatches.isEmpty { advanceMatch(by: 1) }
+        // PDFKit's incremental async search keeps the main thread responsive
+        // on large PDFs and delivers matches via `PDFDocumentDelegate`.
+        isSearching = true
+        document.beginFindString(query, withOptions: [.caseInsensitive])
     }
 
     @objc private func findNext() { advanceMatch(by: 1) }
@@ -352,7 +421,7 @@ public final class PDFViewerWindowController: NSWindowController {
     // MARK: - Error presentation
 
     private func showError(_ error: Error) {
-        guard let window = window else { NSAlert(error: error).runModal(); return }
+        guard let window = window, window.isVisible else { NSAlert(error: error).runModal(); return }
         NSAlert(error: error).beginSheetModal(for: window)
     }
 }
@@ -361,9 +430,52 @@ public final class PDFViewerWindowController: NSWindowController {
 
 extension PDFViewerWindowController: NSWindowDelegate {
     public func windowWillClose(_ notification: Notification) {
+        searchGeneration &+= 1
+        isSearching = false
+        pdfView.document?.cancelFindString()
+        pdfView.document?.delegate = nil
         // Drop our self-reference so ARC can deallocate the controller (and the
         // window it owns). This is what prevents the leak.
         Self.registry.removeAll { $0 === self }
+        if Self.registry.isEmpty { Self.lastCascadeTopLeft = nil }
+        // Clean up the per-download temp folder once the viewer closes (or
+        // defer until any in-flight Save-a-Copy finishes).
+        if let tempDir = Self.tempDownloadParentIfCached(fileURL) {
+            if pendingSaveCount > 0 {
+                deferredCleanupDir = tempDir
+            } else {
+                DispatchQueue.global(qos: .utility).async {
+                    try? FileManager.default.removeItem(at: tempDir)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - PDFDocumentDelegate (incremental async find)
+
+extension PDFViewerWindowController: PDFDocumentDelegate {
+    public func didMatchString(_ instance: PDFSelection) {
+        let gen = searchGeneration
+        let apply = { [weak self] in
+            guard let self, self.isSearching, self.searchGeneration == gen else { return }
+            self.searchMatches.append(instance)
+            if self.searchMatches.count == 1 {
+                self.pdfView.highlightedSelections = [instance]
+                self.advanceMatch(by: 1)
+            }
+        }
+        if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
+    }
+
+    public func documentDidEndDocumentFind(_ notification: Notification) {
+        let gen = searchGeneration
+        let apply = { [weak self] in
+            guard let self, self.isSearching, self.searchGeneration == gen else { return }
+            self.isSearching = false
+            self.pdfView.highlightedSelections = self.searchMatches.isEmpty ? nil : self.searchMatches
+        }
+        if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
     }
 }
 

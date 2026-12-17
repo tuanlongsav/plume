@@ -78,20 +78,42 @@ public final class WebStylingCoordinator {
 
     // MARK: Tracker blocking
 
+    /// Cache key combining `TrackerRules.identifier` with a deterministic
+    /// FNV-1a digest of the encoded rules, so WebKit skips recompiling on every
+    /// launch while still invalidating automatically if the rule list changes.
+    private static let trackerRuleListID: String = {
+        let json = TrackerRules.json()
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in json.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x100000001b3
+        }
+        return "\(TrackerRules.identifier).\(String(hash, radix: 16))"
+    }()
+
     var isBlockingTrackers: Bool { Preferences.blockTrackers }
 
-    /// Compile `TrackerRules` and attach it, then `done`. WebKit compiles off
-    /// the main thread and keeps the result under the identifier; the first
-    /// page load waits for it so the blocker covers that load too. `done` runs
-    /// once even if the store fails, so the page always loads.
+    /// Look up the compiled `TrackerRules` first and only compile on a cache
+    /// miss, then attach and call `done`. `done` runs once even if the store
+    /// fails, so the page always loads.
     func prepareTrackerBlocking(then done: @escaping () -> Void) {
         guard let store = WKContentRuleListStore.default() else { done(); return }
-        store.compileContentRuleList(forIdentifier: TrackerRules.identifier,
-                                     encodedContentRuleList: TrackerRules.json()) { [weak self] list, _ in
+        let identifier = Self.trackerRuleListID
+        let finish: (WKContentRuleList?) -> Void = { [weak self] list in
             DispatchQueue.main.async {
                 self?.trackerList = list
                 self?.applyTrackerBlocking()
                 done()
+            }
+        }
+        store.lookUpContentRuleList(forIdentifier: identifier) { list, _ in
+            if let list {
+                finish(list)
+                return
+            }
+            store.compileContentRuleList(forIdentifier: identifier,
+                                         encodedContentRuleList: TrackerRules.json()) { compiled, _ in
+                finish(compiled)
             }
         }
     }

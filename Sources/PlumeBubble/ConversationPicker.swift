@@ -12,6 +12,7 @@ final class ConversationRow: NSView {
     var onDelete: ((BubbleConversation) -> Void)?
     private let avatarView = NSImageView()
     private let initialsLabel = NSTextField(labelWithString: "")
+    private let dot = NSView()
     private var highlighted = false
 
     init(conversation: BubbleConversation) {
@@ -20,7 +21,6 @@ final class ConversationRow: NSView {
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
         layer?.cornerRadius = 8
-        layer?.backgroundColor = NSColor.clear.cgColor
 
         avatarView.wantsLayer = true
         avatarView.layer?.cornerRadius = 28
@@ -54,13 +54,13 @@ final class ConversationRow: NSView {
         detail.translatesAutoresizingMaskIntoConstraints = false
         addSubview(detail)
 
-        let dot = NSView()
         dot.wantsLayer = true
         dot.layer?.cornerRadius = 5
-        dot.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
         dot.isHidden = !conversation.unread
         dot.translatesAutoresizingMaskIntoConstraints = false
         addSubview(dot)
+
+        refreshColors()
 
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: 72),
@@ -109,17 +109,33 @@ final class ConversationRow: NSView {
     @objc private func deleteTapped() { onDelete?(conversation) }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshColors()
+    }
+
+    private func refreshColors() {
+        withEffectiveAppearance {
+            dot.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+            applyHighlightColor()
+        }
+    }
+
+    private func applyHighlightColor() {
+        // Never assign nil — on a layer-backed view that can leave the previous
+        // fill composited as a translucent smear while scrolling.
+        layer?.backgroundColor = highlighted
+            ? NSColor.labelColor.withAlphaComponent(0.08).cgColor
+            : NSColor.clear.cgColor
+    }
+
     /// List-owned hover: rows do not track enter/exit themselves. Scrolling
     /// moves rows under a still cursor without those events, which left a
     /// stale highlight ("ghost") on the wrong row.
     func setHighlighted(_ on: Bool) {
         guard on != highlighted else { return }
         highlighted = on
-        // Never assign nil — on a layer-backed view that can leave the previous
-        // fill composited as a translucent smear while scrolling.
-        layer?.backgroundColor = on
-            ? NSColor.labelColor.withAlphaComponent(0.08).cgColor
-            : NSColor.clear.cgColor
+        withEffectiveAppearance { applyHighlightColor() }
     }
 }
 
@@ -145,10 +161,13 @@ final class ConversationListView: NSView {
     private let search = NSSearchField()
     private weak var scroll: NSScrollView?
     private var all: [BubbleConversation] = []
+    private var rowsByID: [String: ConversationRow] = [:]
     private var hoverTracker: NSTrackingArea?
     private var canLoadMore = false
     private var loadMoreBusy = false
     private let loadMoreButton = NSButton()
+    private let loadMoreWrap = NSView()
+    private var renderGeneration = 0
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -193,6 +212,16 @@ final class ConversationListView: NSView {
         loadMoreButton.translatesAutoresizingMaskIntoConstraints = false
         loadMoreButton.setButtonType(.momentaryPushIn)
         loadMoreButton.controlSize = .regular
+        loadMoreWrap.translatesAutoresizingMaskIntoConstraints = false
+        loadMoreWrap.addSubview(loadMoreButton)
+        NSLayoutConstraint.activate([
+            loadMoreWrap.heightAnchor.constraint(equalToConstant: 52),
+            loadMoreButton.centerXAnchor.constraint(equalTo: loadMoreWrap.centerXAnchor),
+            loadMoreButton.centerYAnchor.constraint(equalTo: loadMoreWrap.centerYAnchor),
+            loadMoreButton.leadingAnchor.constraint(greaterThanOrEqualTo: loadMoreWrap.leadingAnchor, constant: 16),
+            loadMoreButton.trailingAnchor.constraint(lessThanOrEqualTo: loadMoreWrap.trailingAnchor, constant: -16),
+            loadMoreButton.heightAnchor.constraint(equalToConstant: 32),
+        ])
         let clip = FlippedView()
         clip.translatesAutoresizingMaskIntoConstraints = false
         clip.addSubview(stack)
@@ -253,6 +282,8 @@ final class ConversationListView: NSView {
              preserveScroll: Bool = false) {
         all = conversations
         self.canLoadMore = canLoadMore
+        let currentByID = Dictionary(conversations.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        rowsByID = rowsByID.filter { id, row in currentByID[id] == row.conversation }
         render(preserveScroll: preserveScroll)
     }
 
@@ -284,33 +315,39 @@ final class ConversationListView: NSView {
         let shown = filtering ? all.filter {
             $0.name.lowercased().contains(q) || $0.preview.lowercased().contains(q)
         } : all
+
+        clearRowHighlights()
         stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+
+        var usedIDs = Set<String>()
         for convo in shown {
-            let row = ConversationRow(conversation: convo)
-            row.onPick = { [weak self] c in self?.onPick?(c) }
-            row.onDelete = { [weak self] c in self?.onDelete?(c) }
+            let row: ConversationRow
+            if usedIDs.insert(convo.id).inserted,
+               let cached = rowsByID[convo.id],
+               cached.conversation == convo {
+                row = cached
+            } else {
+                let created = ConversationRow(conversation: convo)
+                created.onPick = { [weak self] c in self?.onPick?(c) }
+                created.onDelete = { [weak self] c in self?.onDelete?(c) }
+                if rowsByID[convo.id] == nil {
+                    rowsByID[convo.id] = created
+                }
+                row = created
+            }
             stack.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
         // Footer only on the unfiltered inbox — search already narrows `all`.
         if canLoadMore, !filtering {
             refreshLoadMoreTitle()
-            let wrap = NSView()
-            wrap.translatesAutoresizingMaskIntoConstraints = false
-            wrap.addSubview(loadMoreButton)
-            NSLayoutConstraint.activate([
-                wrap.heightAnchor.constraint(equalToConstant: 52),
-                loadMoreButton.centerXAnchor.constraint(equalTo: wrap.centerXAnchor),
-                loadMoreButton.centerYAnchor.constraint(equalTo: wrap.centerYAnchor),
-                loadMoreButton.leadingAnchor.constraint(greaterThanOrEqualTo: wrap.leadingAnchor, constant: 16),
-                loadMoreButton.trailingAnchor.constraint(lessThanOrEqualTo: wrap.trailingAnchor, constant: -16),
-                loadMoreButton.heightAnchor.constraint(equalToConstant: 32),
-            ])
-            stack.addArrangedSubview(wrap)
-            wrap.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            stack.addArrangedSubview(loadMoreWrap)
+            loadMoreWrap.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
+        renderGeneration &+= 1
+        let generation = renderGeneration
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
+            guard let self, self.renderGeneration == generation else { return }
             if preserveScroll {
                 self.scroll?.documentView?.scroll(NSPoint(x: 0, y: savedY))
             } else {

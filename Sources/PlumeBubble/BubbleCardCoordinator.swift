@@ -23,9 +23,14 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
     /// fold the card mid-attach.
     private var attachmentPickerActive = false
     /// True while `positionCard` has the card ordered out to move it between
-    /// displays — that resignKey is ours, not the user clicking away.
+    /// displays or Spaces — that resignKey is ours, not the user clicking away.
     private var relocatingCard = false
     private var observingURL = false
+    /// Monotonic token cancelling stale fade/fold completion handlers when
+    /// open() and collapse() race back-to-back.
+    private var transitionGeneration: UInt64 = 0
+    /// Timestamp of the last `open()` to filter spurious fullscreen `resignKey` bounces.
+    private var openedAt: CFTimeInterval = 0
 
     private let fixupLadder = DelayedLadder()
     private let scrollLadder = DelayedLadder()
@@ -48,6 +53,7 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
     var onRemoveConversationHead: (String) -> Void = { _ in }
     var onClearBadgeForConversation: (String) -> Void = { _ in }
     var onOrderBubblesFront: () -> Void = {}
+    var isPointerOverCardOrChain: () -> Bool = { false }
 
     var webView: WKWebView { pageBridge.webView }
     var sheetHost: NSWindow? { isExpanded ? card : nil }
@@ -102,6 +108,7 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
     }
 
     func dismiss() {
+        transitionGeneration &+= 1
         releaseWebView()
         theater.stopPolling()
         tether.hide()
@@ -111,9 +118,41 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
         card.orderOut(nil)
     }
 
+    /// Re-attach an expanded card to the active Space if macOS left it parked
+    /// behind a fullscreen Space (`isVisible && !isOnActiveSpace`).
+    func reattachToActiveSpaceIfNeeded(force: Bool = false) {
+        guard isExpanded else { return }
+        let shouldReattach = force
+            || BubbleCardVisibility.needsSpaceReattach(isVisible: card.isVisible,
+                                                       isOnActiveSpace: card.isOnActiveSpace)
+        guard shouldReattach else { return }
+        let wasKey = card.isKeyWindow
+        relocatingCard = true
+        if card.isVisible { card.orderOut(nil) }
+        PlumeOverlay.apply(to: card)
+        card.orderFrontRegardless()
+        if wasKey { card.makeKey() }
+        relocatingCard = false
+    }
+
     func cancelPendingCollapse() {
         collapseWork?.cancel()
         collapseWork = nil
+    }
+
+    /// Re-focus a card already open on the active Space (e.g. notification click),
+    /// refreshing the resign-key grace window and ensuring bubbles remain on top.
+    func focusAlreadyOpenCard() {
+        guard isExpanded else { return }
+        cancelPendingCollapse()
+        openedAt = CACurrentMediaTime()
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0
+            card.animator().alphaValue = 1
+        }
+        onPromoteOverlayStack()
+        card.makeKey()
+        onOrderBubblesFront()
     }
 
     func markRedockedAfterDrag() {
@@ -157,12 +196,21 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
         PlumeTrace.log("  centres[0] SAU adopt=\(PlumeTrace.p(physics.store.heads.first?.centre ?? .zero)) anchorTarget=\(PlumeTrace.p(physics.anchorTarget))")
         PlumeTrace.log("  card TRƯỚC=\(PlumeTrace.r(card.frame)) cardScreen=\(PlumeTrace.r(card.screen?.frame ?? .zero)) visible=\(card.isVisible) docked=\(physics.docked)")
 
-        // Same bubble twice = close it again. Compare with what the card is
+        // Same bubble twice = close it again, but ONLY when the card is
+        // actually visible on the active Space (not stranded behind a
+        // fullscreen Space or mid-fade). Compare with what the card is
         // ACTUALLY showing so a swipe-back or link inside the card does not
         // misread a re-click as dismiss.
         let live = ThreadURL.id(from: webView.url)
-        if toggle, isExpanded, card.isVisible,
-           (convo == nil && showingPicker) || (convo != nil && convo?.id == live) {
+        let isSameTarget = (convo == nil && showingPicker) || (convo != nil && convo?.id == live)
+        if BubbleCardVisibility.shouldToggleCollapse(
+            toggle: toggle,
+            isExpanded: isExpanded,
+            isVisible: card.isVisible,
+            isOnActiveSpace: card.isOnActiveSpace,
+            alphaValue: card.alphaValue,
+            isSameTarget: isSameTarget
+        ) {
             collapse()
             return
         }
@@ -175,11 +223,11 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
             showPicker()
         }
 
-        // Place the card under the chain whenever it is appearing or the chain
-        // changed display. While already docked on the same display, leave the
-        // user's dragged position alone.
+        // Place the card under the chain whenever it is appearing, stranded on
+        // another Space, or the chain changed display. While already docked on
+        // the same display and active Space, leave the user's dragged position alone.
         let cardMid = NSPoint(x: card.frame.midX, y: card.frame.midY)
-        if !card.isVisible || !physics.docked
+        if !card.isVisible || !card.isOnActiveSpace || !physics.docked
             || screens.nearest(to: cardMid) !== screens.nearest(to: physics.store.heads.first?.centre ?? cardMid) {
             positionCard()
             PlumeTrace.log("  -> positionCard()")
@@ -189,8 +237,12 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
         }
         PlumeTrace.log("  card SAU=\(PlumeTrace.r(card.frame)) cardScreen=\(PlumeTrace.r(card.screen?.frame ?? .zero))")
 
+        let alreadyShownHere = isExpanded && card.isVisible && card.isOnActiveSpace && card.alphaValue > 0.5
         isExpanded = true
         physics.docked = true
+        transitionGeneration &+= 1
+        let gen = transitionGeneration
+        openedAt = CACurrentMediaTime()
         // Open-boost layout before the first docked frame, then land on packed
         // row slots immediately — otherwise every head piles onto rest-step X
         // while diameters are still animating and the row looks stacked.
@@ -201,27 +253,49 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
         // A short fade + layer transform, deliberately not a window-frame
         // animation (which would re-lay-out the WKWebView on every frame).
         card.contentView?.layer?.removeAnimation(forKey: "plume.fold")
+        card.contentView?.layer?.removeAnimation(forKey: "plume.unfold")
         card.contentView?.layer?.transform = CATransform3DIdentity
-        card.alphaValue = 0
+        if !alreadyShownHere {
+            // Cancel any in-flight collapse fade-out first, and never order in at
+            // alpha 0: WindowServer can treat a 0-alpha panel as non-hittable on
+            // a fullscreen Space.
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0
+                card.animator().alphaValue = 0.02
+            }
+        }
         onPromoteOverlayStack()
         card.makeKey()
+        onOrderBubblesFront()
         onScheduleOverlayPromote(true)
 
-        if let layer = card.contentView?.layer {
-            let f = card.frame
-            let from = CATransform3D.plumeCentered(
-                center: CGPoint(x: f.width / 2, y: f.height / 2), scale: 0.94)
-            let unfold = CABasicAnimation(keyPath: "transform")
-            unfold.fromValue = from
-            unfold.toValue = CATransform3DIdentity
-            unfold.duration = 0.13
-            unfold.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            layer.add(unfold, forKey: "plume.unfold")
-        }
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.11
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            card.animator().alphaValue = 1
+        if !alreadyShownHere {
+            if let layer = card.contentView?.layer {
+                let f = card.frame
+                let from = CATransform3D.plumeCentered(
+                    center: CGPoint(x: f.width / 2, y: f.height / 2), scale: 0.94)
+                let unfold = CABasicAnimation(keyPath: "transform")
+                unfold.fromValue = from
+                unfold.toValue = CATransform3DIdentity
+                unfold.duration = 0.13
+                unfold.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                layer.add(unfold, forKey: "plume.unfold")
+            }
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.11
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                card.animator().alphaValue = 1
+            }, completionHandler: { [weak self] in
+                guard let self, self.transitionGeneration == gen, self.isExpanded else { return }
+                self.card.alphaValue = 1
+            })
+        } else {
+            // Even when already visible on this Space, zero-duration animator
+            // stops any in-flight fade from fighting the steady alpha = 1.
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0
+                card.animator().alphaValue = 1
+            }
         }
         // Newest-first order may have changed while the chain was idle.
         onRefreshUnreadFlags()
@@ -235,6 +309,8 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
         isExpanded = false
         physics.docked = false
         physics.store.hoverFocus = nil
+        transitionGeneration &+= 1
+        let gen = transitionGeneration
         pushCardClip()
         tether.hide()
         onWake()                              // the chain flies home to its column
@@ -269,13 +345,12 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
             fold.isRemovedOnCompletion = false
             layer.add(fold, forKey: "plume.fold")
         }
-        NSAnimationContext.runAnimationGroup { ctx in
+        NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = duration
             ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
             card.animator().alphaValue = 0
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in
-            guard let self, !self.isExpanded else { return }   // reopened mid-fold
+        }, completionHandler: { [weak self] in
+            guard let self, self.transitionGeneration == gen, !self.isExpanded else { return }
             self.card.orderOut(nil)
             // Detach: this is what lets WebKit stop rendering the card. The web
             // view itself stays alive, so messages keep arriving and reopening
@@ -286,7 +361,7 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
             self.card.contentView?.layer?.removeAnimation(forKey: "plume.fold")
             self.card.contentView?.layer?.transform = CATransform3DIdentity
             self.card.alphaValue = 1
-        }
+        })
     }
 
     private func shrinkTarget() -> NSRect {
@@ -475,8 +550,11 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
         let destScreen = screens.nearest(to: NSPoint(x: dest.midX, y: dest.midY))
         PlumeTrace.log("  positionCard want=\(PlumeTrace.r(dest)) visible=\(PlumeTrace.r(visible)) destScreen=\(PlumeTrace.r(destScreen.frame))")
 
-        // orderOut first when hopping displays so the panel drops its old screen association.
-        let hop = card.isVisible && card.screen != nil && card.screen !== destScreen
+        // orderOut first when hopping displays or stranded on another Space so
+        // the panel drops its old screen/Space association before ordering in.
+        let offActiveSpace = BubbleCardVisibility.needsSpaceReattach(
+            isVisible: card.isVisible, isOnActiveSpace: card.isOnActiveSpace)
+        let hop = (card.isVisible && card.screen != nil && card.screen !== destScreen) || offActiveSpace
         let wasKey = card.isKeyWindow
         if hop {
             relocatingCard = true
@@ -564,9 +642,17 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
         guard isExpanded else { return }
         guard !physics.dragging, !physics.cardTravelsWithChain, !relocatingCard else { return }
         guard !attachmentPickerActive else { return }
+        if BubbleCardVisibility.shouldIgnoreResignKey(
+            openedAt: openedAt,
+            now: CACurrentMediaTime(),
+            pointerInsideCardOrChain: isPointerOverCardOrChain()
+        ) {
+            onPromoteOverlayStack()
+            return
+        }
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.isExpanded, !self.card.isKeyWindow else { return }
-            guard !self.physics.dragging, !self.physics.cardTravelsWithChain else { return }
+            guard !self.physics.dragging, !self.physics.cardTravelsWithChain, !self.relocatingCard else { return }
             guard !self.attachmentPickerActive else { return }
             self.collapse()
         }
@@ -577,9 +663,14 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
 
     func windowDidBecomeKey(_ notification: Notification) {
         cancelPendingCollapse()
-        // Becoming key can demote a nonactivating panel relative to fullscreen
-        // peers — re-assert the same overlay stack the bubbles already keep.
-        if isExpanded { onPromoteOverlayStack() }
+        guard isExpanded else { return }
+        // Becoming key raises the card above its bubble siblings; re-assert the
+        // stack if off-Space, otherwise just lift the bubbles back on top.
+        if !card.isOnActiveSpace {
+            onPromoteOverlayStack()
+        } else {
+            onOrderBubblesFront()
+        }
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {

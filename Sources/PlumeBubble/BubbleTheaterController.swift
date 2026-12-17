@@ -42,16 +42,24 @@ final class BubbleTheaterController {
     deinit { stopPolling() }
 
     /// Poll theatre open/close while a thread is showing in the card.
+    /// Uses a calmer 0.40 s cadence while reading chat (fewer JS evaluations
+    /// and forced layouts) and speeds up to 0.25 s while a lightbox is open
+    /// so closing it restores the card promptly.
     func startPolling() {
         guard pollTimer == nil else { return }
-        let t = Timer(timeInterval: 0.22, repeats: true) { [weak self] _ in
+        scheduleTimer(interval: isActive ? 0.25 : 0.40, tolerance: isActive ? 0.05 : 0.10)
+    }
+
+    private func scheduleTimer(interval: TimeInterval, tolerance: TimeInterval) {
+        pollTimer?.invalidate()
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             guard let self, self.isThreadShowing() else { return }
             // Covered or on another Space: nobody can open a photo in it, and
-            // each detect pass walks every image in the page.
+            // each detect pass walks images in the page.
             guard self.card?.occlusionState.contains(.visible) == true else { return }
             self.pollOnce()
         }
-        t.tolerance = 0.05
+        t.tolerance = tolerance
         RunLoop.main.add(t, forMode: .common)
         pollTimer = t
     }
@@ -68,8 +76,8 @@ final class BubbleTheaterController {
                 self.closeTicks = 0
                 self.holdUntil = 0
                 self.openTicks += 1
-                // Two ticks (~0.44s): a one-frame emoji/reaction dialog must
-                // not expand the card. Photo theatre stays open well past that.
+                // Two ticks: a one-frame emoji/reaction dialog must not expand
+                // the card. Photo theatre stays open well past that.
                 if self.openTicks >= 2 { self.enter() }
             } else {
                 self.openTicks = 0
@@ -91,6 +99,7 @@ final class BubbleTheaterController {
         closeTicks = 0
         holdUntil = CACurrentMediaTime() + 2.0
         preTheaterSize = card.contentRect(forFrameRect: card.frame).size
+        if pollTimer != nil { scheduleTimer(interval: 0.25, tolerance: 0.05) }
 
         onPushCardClip()
 
@@ -113,6 +122,7 @@ final class BubbleTheaterController {
         openTicks = 0
         closeTicks = 0
         holdUntil = 0
+        if pollTimer != nil { scheduleTimer(interval: 0.40, tolerance: 0.10) }
         if restore, let saved = preTheaterSize, let card {
             let size = BubbleCardLayout.restoredTheaterSize(
                 saved: saved, minSize: card.minSize,

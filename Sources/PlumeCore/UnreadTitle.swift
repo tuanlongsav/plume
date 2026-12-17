@@ -20,20 +20,41 @@ public enum UnreadTitle {
             }
         }
         // The app's own resting title, with no count: nothing unread.
-        let lower = title.lowercased()
-        if lower.contains("messenger") || lower.contains("facebook") { return 0 }
+        if isRestingTitle(title) { return 0 }
         return nil
+    }
+
+    /// True only when `title` is Messenger/Facebook's own idle page title,
+    /// not a flashing sender notification whose display name happens to
+    /// contain "Facebook" or "Messenger".
+    private static func isRestingTitle(_ title: String) -> Bool {
+        let lower = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.isEmpty { return false }
+
+        if lower == "messenger" || lower == "facebook"
+            || lower == "chats" || lower == "đoạn chat" {
+            return true
+        }
+
+        let flashMarkers = [
+            "sent you", "messaged you", "replied", "reacted", "called you",
+            "đã gửi", "đã nhắn", "gửi tin nhắn", "nhắn tin",
+        ]
+        if flashMarkers.contains(where: { lower.contains($0) }) { return false }
+
+        let suffixes = [" | facebook", " - facebook", " | messenger", " - messenger"]
+        if suffixes.contains(where: { lower.hasSuffix($0) }) { return true }
+
+        for brand in ["messenger", "facebook"] {
+            if lower.hasPrefix(brand + " (") && lower.hasSuffix(")") { return true }
+            if lower.hasPrefix(brand + " |") || lower.hasPrefix(brand + " -") { return true }
+        }
+        return false
     }
 }
 
 /// Shared unread count formatting for the Dock icon, menu bar icon and app chip.
 public enum UnreadBadge {
-    /// Messenger encodes the unread count as a *leading* "(N)" in the page
-    /// title, e.g. "(3) Messenger". Falls back to 0 when no count is present.
-    public static func count(from title: String?) -> Int {
-        UnreadTitle.count(from: title) ?? 0
-    }
-
     /// Dock, menu bar and app-chip badge text: nothing at zero, capped at
     /// "99+", and nothing at all while the user has asked for no count
     /// (`Preferences.hideUnreadCount`). Notifications are unaffected.

@@ -40,3 +40,48 @@ public final class DelayedLadder {
         }
     }
 }
+
+/// Monotonic generation token + single cancellable retry item, used to ensure
+/// overlapping async sequences (e.g. cold-launch bubble restore vs manual toggle)
+/// supersede earlier attempts cleanly.
+public final class RetryGate {
+    public private(set) var generation: UInt64 = 0
+    private var pending: DispatchWorkItem?
+    private let queue: DispatchQueue
+
+    public init(queue: DispatchQueue = .main) {
+        self.queue = queue
+    }
+
+    deinit { cancel() }
+
+    @discardableResult
+    public func begin() -> UInt64 {
+        cancel()
+        return generation
+    }
+
+    public func cancel() {
+        generation &+= 1
+        pending?.cancel()
+        pending = nil
+    }
+
+    public func isCurrent(_ token: UInt64) -> Bool {
+        generation == token
+    }
+
+    public func scheduleRetry(after delay: TimeInterval,
+                              token: UInt64,
+                              action: @escaping () -> Void) {
+        guard isCurrent(token) else { return }
+        pending?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.isCurrent(token) else { return }
+            self.pending = nil
+            action()
+        }
+        pending = item
+        queue.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+}

@@ -170,7 +170,7 @@ public enum UpdateInstaller {
         try shell.run()
     }
 
-    public static func removeLeftoverStaging() {
-        try? FileManager.default.removeItem(at: stagingURL)
+    public static func removeLeftoverStaging(at url: URL = stagingURL) {
+        try? FileManager.default.removeItem(at: url)
     }
 }

@@ -18,7 +18,7 @@ final class UpdateProgressWindow: NSObject, NSWindowDelegate {
         super.init()
         panel.title = "Plume"
         panel.isReleasedWhenClosed = false
-        panel.level = PlumeOverlay.isActive ? PlumeOverlay.level : .floating
+        applyWindowTier()
         panel.delegate = self
 
         label.stringValue = L.t("Đang tải Plume \(version)…", "Downloading Plume \(version)…")
@@ -41,14 +41,24 @@ final class UpdateProgressWindow: NSObject, NSWindowDelegate {
     }
 
     func show() {
+        applyWindowTier()
         panel.center()
         NSApp.plumeActivate()
         panel.makeKeyAndOrderFront(nil)
     }
 
     func bringToFront() {
+        applyWindowTier()
         NSApp.plumeActivate()
         panel.makeKeyAndOrderFront(nil)
+    }
+
+    private func applyWindowTier() {
+        if PlumeOverlay.isActive {
+            PlumeOverlay.applyModalIfActive(to: panel)
+        } else if panel.level != .floating {
+            panel.level = .floating
+        }
     }
 
     func setFraction(_ fraction: Double) {

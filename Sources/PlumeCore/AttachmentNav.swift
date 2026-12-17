@@ -16,8 +16,13 @@ import Foundation
 public struct AttachmentNavTracker {
     /// The last allowed main-frame decision was for an attachment.
     private var expecting = false
-    /// The attachment navigation whose response is still to be decided.
-    private var tagged: ObjectIdentifier?
+    /// Attachment navigations known to still be in flight (e.g. a direct
+    /// `window.open` load whose `started` callback hasn't fired yet when a
+    /// second click arrives).
+    private var taggedNavs: Set<ObjectIdentifier> = []
+    /// The latest started/loaded attachment navigation whose main-frame
+    /// response is still to be decided.
+    private var active: ObjectIdentifier?
 
     public init() {}
 
@@ -30,34 +35,43 @@ public struct AttachmentNavTracker {
     /// A load Plume started itself (`window.open` of an attachment), whose
     /// navigation object is known at once.
     public mutating func loadedDirectly(_ navigation: ObjectIdentifier) {
-        tagged = navigation
+        taggedNavs.insert(navigation)
+        active = navigation
     }
 
     /// A main-frame navigation started. True when it is the attachment
     /// fetch, which should not flash the loading pill. Any other one
     /// supersedes whatever attachment was in flight.
     public mutating func started(_ navigation: ObjectIdentifier) -> Bool {
-        if navigation == tagged { expecting = false; return true }
-        if expecting {
+        if taggedNavs.contains(navigation) {
             expecting = false
-            tagged = navigation
+            active = navigation
             return true
         }
-        tagged = nil
+        if expecting {
+            expecting = false
+            taggedNavs.insert(navigation)
+            active = navigation
+            return true
+        }
+        active = nil
+        taggedNavs.removeAll()
         return false
     }
 
     /// A main-frame response arrived; it belongs to the latest navigation.
     /// True when that is an attachment fetch. Consumes the tag.
     public mutating func responseForMainFrame() -> Bool {
-        defer { tagged = nil }
-        return tagged != nil
+        guard let nav = active else { return false }
+        active = nil
+        return taggedNavs.remove(nav) != nil
     }
 
     /// A navigation failed. Only its own state ends with it: clicking a
     /// second attachment cancels the first, and that failure is reported
     /// after the second has already been tagged.
     public mutating func failed(_ navigation: ObjectIdentifier) {
-        if navigation == tagged { tagged = nil }
+        taggedNavs.remove(navigation)
+        if active == navigation { active = nil }
     }
 }

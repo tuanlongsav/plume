@@ -16,7 +16,10 @@ extension InjectedScript {
     window.__plumeOpenThread = function (href, force) {
         try {
             function id(u) {
-                var p = String(u || "").split("?")[0].replace(/\/+$/, "").split("/");
+                var clean = String(u || "").split("#")[0].split("?")[0];
+                var m = /\/t\/([^\/]+)/.exec(clean);
+                if (m) return m[1];
+                var p = clean.replace(/\/+$/, "").split("/");
                 return p[p.length - 1] || "";
             }
             var want = id(href);
@@ -47,6 +50,7 @@ extension InjectedScript {
     // while it remounts — a bounded ladder that ends by itself, never a
     // standing loop. Native code re-applies the class once this settles.
     window.__plumeOpenThreadRetry = function (href, force) {
+        var seq = (window.__plumeOpenThreadSeq = (window.__plumeOpenThreadSeq || 0) + 1);
         if (window.__plumeOpenThread(href, force)) return Promise.resolve(true);
         var root = document.documentElement;
         if (!root.classList.contains("plume-card-thread")) return Promise.resolve(false);
@@ -54,6 +58,7 @@ extension InjectedScript {
         return new Promise(function (resolve) {
             var tries = 0;
             (function again() {
+                if (seq !== window.__plumeOpenThreadSeq) return resolve(false);
                 if (window.__plumeOpenThread(href, force)) return resolve(true);
                 if (++tries >= 8) return resolve(false);
                 setTimeout(again, 80);
@@ -69,21 +74,29 @@ extension InjectedScript {
         try {
             var main = document.querySelector('[role="main"]');
             if (!main) return false;
-            // Labels pass through norm() and are matched by substring, so
-            // accent-free stems cover the accented and plural variants.
             var phrases = ["jump to present", "nhay den hien tai", "new message", "tin nhan moi"];
             \#(InjectedScript.normJS)
+            function isJumpLabel(l) {
+                var stripped = l.replace(/^\d+\+?\s+/, "");
+                for (var p = 0; p < phrases.length; p++) {
+                    var ph = phrases[p];
+                    if (stripped === ph || stripped === ph + "s"
+                        || stripped.indexOf(ph + " ") === 0) {
+                        return true;
+                    }
+                }
+                return false;
+            }
             var jumped = false;
-            var controls = main.querySelectorAll('[role="button"], button, a[role="link"]');
+            // Buttons only — never click `a[role="link"]` inside messages.
+            var controls = main.querySelectorAll('[role="button"], button');
             for (var c = 0; c < controls.length; c++) {
                 var label = norm(controls[c].innerText || controls[c].getAttribute("aria-label"));
-                if (!label || label.length > 48) continue;
-                for (var p = 0; p < phrases.length; p++) {
-                    if (label.indexOf(phrases[p]) >= 0) {
-                        controls[c].click();
-                        jumped = true;
-                        break;
-                    }
+                if (!label || label.length > 36) continue;
+                if (isJumpLabel(label)) {
+                    controls[c].click();
+                    jumped = true;
+                    break;
                 }
             }
             // The scroller found last time is reused while it is still in
@@ -107,7 +120,7 @@ extension InjectedScript {
             }
             if (!best) return false;
             var atEnd = best.scrollHeight - best.scrollTop - best.clientHeight <= 2;
-            for (var n = 0; n < 5; n++) best.scrollTop = best.scrollHeight;
+            best.scrollTop = best.scrollHeight;
             var rows = main.querySelectorAll('[role="row"], [role="gridcell"]');
             if (rows.length) {
                 rows[rows.length - 1].scrollIntoView({ block: "end", inline: "nearest" });
@@ -116,6 +129,7 @@ extension InjectedScript {
             return atEnd && !jumped ? "settled" : true;
         } catch (e) { return false; }
     };
+    window.__plumeThreadHelpersReady = true;
     """#
 
     /// Hides Messenger's focus-revealed "skip to main content" anchor inside the
@@ -200,19 +214,20 @@ extension InjectedScript {
     // is never reused, so closing the lightbox is seen on the next poll.
     g.__plumeDetectTheater = function () {
         try {
+            var dialogs = document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]');
             var sig = location.href + "|" + document.getElementsByTagName("img").length +
-                "|" + document.getElementsByTagName("video").length + "|" +
-                document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]').length;
+                "|" + document.getElementsByTagName("video").length + "|" + dialogs.length;
             var memo = g.__plumeTheaterMemo || (g.__plumeTheaterMemo = { sig: "", skips: 0 });
-            if (sig === memo.sig && memo.skips < 4) { memo.skips++; return false; }
-            var open = detectTheater();
+            var maxSkips = dialogs.length === 0 ? 12 : 4;
+            if (sig === memo.sig && memo.skips < maxSkips) { memo.skips++; return false; }
+            var open = detectTheater(dialogs);
             memo.sig = open ? "" : sig;
             memo.skips = 0;
             return open;
         } catch (e) { return false; }
     };
 
-    function detectTheater() {
+    function detectTheater(dialogs) {
         try {
             var W = window.innerWidth || 0, H = window.innerHeight || 0;
             if (W < 200 || H < 200) return false;
@@ -254,14 +269,24 @@ extension InjectedScript {
                     label: labelOf(el), largeMedia: large, smallImgs: small
                 };
             }
-            var nodes = document.querySelectorAll(
+            var checked = [];
+            var nodes = dialogs || document.querySelectorAll(
                 '[role="dialog"], [role="alertdialog"], [aria-modal="true"]');
             for (var i = 0; i < nodes.length; i++) {
+                checked.push(nodes[i]);
                 if (g.__plumeIsPhotoTheater(metrics(nodes[i]))) return true;
             }
             var media = document.querySelectorAll("img, video");
             for (var m = 0; m < media.length; m++) {
                 var el = media[m];
+                // Cheap intrinsic-size pre-filter avoids forcing layout on
+                // small avatars, icons and emoji tiles.
+                if (el.tagName === "IMG") {
+                    if (el.complete && el.naturalWidth === 0) continue;
+                    if (el.naturalWidth > 0 && (el.naturalWidth < 200 || el.naturalHeight < 150)) continue;
+                } else if (el.tagName === "VIDEO") {
+                    if (el.videoWidth > 0 && (el.videoWidth < 200 || el.videoHeight < 150)) continue;
+                }
                 var r = el.getBoundingClientRect();
                 if (r.width < 220 || r.height < 180) continue;
                 var n = el;
@@ -275,7 +300,10 @@ extension InjectedScript {
                     try { modal = n.getAttribute("aria-modal") === "true"; } catch (e) {}
                     if (cs.position === "fixed" || cs.position === "sticky"
                             || role === "dialog" || role === "alertdialog" || modal) {
-                        if (g.__plumeIsPhotoTheater(metrics(n))) return true;
+                        if (checked.indexOf(n) === -1) {
+                            checked.push(n);
+                            if (g.__plumeIsPhotoTheater(metrics(n))) return true;
+                        }
                         break;
                     }
                     n = n.parentElement;

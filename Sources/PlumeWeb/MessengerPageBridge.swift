@@ -8,10 +8,6 @@ import WebKit
 public final class MessengerPageBridge {
     public private(set) weak var webView: WKWebView?
 
-    /// Encoded once: `setCardThreadMode` runs ~9 times per thread open.
-    private static let cardThreadCSSJSON =
-        InjectedScript.stringLiteral(InjectedScript.cardThreadCSS) ?? "\"\""
-
     public init(webView: WKWebView) {
         self.webView = webView
     }
@@ -54,19 +50,34 @@ public final class MessengerPageBridge {
     }
 
     /// Toggle the bubble card's sidebar/top-bar hiding stylesheet.
+    /// Every rule in `cardThreadCSS` is scoped to `html.plume-card-thread`, so
+    /// the `<style>` tag only needs to be inserted once per document; toggling
+    /// only touches the class (and only when its state actually changes).
     public func setCardThreadMode(active: Bool) {
-        let flag = active ? "true" : "false"
-        let js = """
-        try {
-          document.documentElement.classList.toggle("plume-card-thread", \(flag));
-        } catch (e) {}
-        if (\(flag)) {
-          window.__plumeSetStyle && window.__plumeSetStyle("\(InjectedScript.StyleID.cardThread)", \(Self.cardThreadCSSJSON));
-        } else {
-          window.__plumeRemoveStyle && window.__plumeRemoveStyle("\(InjectedScript.StyleID.cardThread)");
+        let styleID = InjectedScript.StyleID.cardThread
+        if !active {
+            let js = """
+            try {
+              var cl = document.documentElement.classList;
+              if (cl.contains("plume-card-thread")) cl.remove("plume-card-thread");
+            } catch (e) {}
+            """
+            webView?.evaluateJavaScript(js, completionHandler: nil)
+            return
         }
+        let js = """
+        (function () {
+          try {
+            var cl = document.documentElement.classList;
+            if (!cl.contains("plume-card-thread")) cl.add("plume-card-thread");
+          } catch (e) {}
+          return !!document.getElementById("\(styleID)");
+        })()
         """
-        webView?.evaluateJavaScript(js, completionHandler: nil)
+        webView?.evaluateJavaScript(js) { [weak self] result, _ in
+            guard (result as? Bool) != true else { return }
+            self?.setStyle(id: styleID, css: InjectedScript.cardThreadCSS)
+        }
     }
 
     // MARK: Conversations
@@ -122,8 +133,15 @@ public final class MessengerPageBridge {
 
     public func injectThreadHelpers(completion: @escaping () -> Void) {
         guard let webView else { completion(); return }
-        webView.evaluateJavaScript(InjectedScript.threadHelpersJS) { _, _ in
-            completion()
+        webView.evaluateJavaScript("window.__plumeThreadHelpersReady === true") { [weak webView] result, _ in
+            if (result as? Bool) == true {
+                completion()
+                return
+            }
+            guard let webView else { completion(); return }
+            webView.evaluateJavaScript(InjectedScript.threadHelpersJS) { _, _ in
+                completion()
+            }
         }
     }
 

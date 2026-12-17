@@ -34,11 +34,25 @@ final class MenuBarItem: NSObject {
 
     deinit {
         NotificationCenter.default.removeObserver(self)
-        NSStatusBar.system.removeStatusItem(item)
+        let statusItem = item
+        if Thread.isMainThread {
+            NSStatusBar.system.removeStatusItem(statusItem)
+        } else {
+            DispatchQueue.main.async {
+                NSStatusBar.system.removeStatusItem(statusItem)
+            }
+        }
     }
 
     @objc private func unreadChanged(_ note: Notification) {
-        setUnread(PlumeUnreadNotification.count(from: note))
+        let count = PlumeUnreadNotification.count(from: note)
+        if Thread.isMainThread {
+            setUnread(count)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.setUnread(count)
+            }
+        }
     }
 
     /// The notification fires on every title change; rewriting an unchanged

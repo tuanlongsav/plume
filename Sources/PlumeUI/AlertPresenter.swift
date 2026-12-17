@@ -25,7 +25,7 @@ public enum AlertPresenter {
         } else {
             NSApp.plumeActivate(userInitiated: userInitiated)
         }
-        if PlumeOverlay.isActive { alert.window.level = PlumeOverlay.level }
+        PlumeOverlay.applyModalIfActive(to: alert.window)
         return alert.runModal()
     }
 
@@ -50,14 +50,15 @@ public enum AlertPresenter {
         let candidate = overlayHost?.sheetHost ?? preferredHost
         let canUseSheet = (candidate?.isVisible == true) && (!requireAppActiveForSheet || NSApp.isActive)
         if canUseSheet, let host = candidate {
+            if PlumeOverlay.isActive, host.level.rawValue >= PlumeOverlay.level.rawValue {
+                alert.window.level = host.level
+            }
             alert.beginSheetModal(for: host, completionHandler: finish)
         } else {
             if activateFromShortcutOnFallback {
                 NSApp.plumeActivate(fromShortcut: true)
             }
-            if alwaysLiftFallback || PlumeOverlay.isActive {
-                alert.window.level = PlumeOverlay.level
-            }
+            PlumeOverlay.applyModalIfActive(to: alert.window, alwaysLift: alwaysLiftFallback)
             let response = alert.runModal()
             finish(response)
         }

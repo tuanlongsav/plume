@@ -99,3 +99,45 @@ public enum BubbleCardLayout {
         )
     }
 }
+
+/// Pure Space/visibility decision rules for the floating bubble card so
+/// fullscreen edge cases (off-Space toggle, forced Space re-attachment and
+/// transient `resignKey` bounces right after open) are unit-tested cleanly.
+public enum BubbleCardVisibility {
+    /// Grace period after opening during which a fullscreen app or Space
+    /// transition may bounce `windowDidResignKey` even though the user did not
+    /// click away.
+    public static let resignKeyGraceWindow: CFTimeInterval = 0.40
+
+    /// Clicking the currently shown bubble toggles the card closed ONLY when
+    /// the card is actually visible to the user on the active Space (not stuck
+    /// on another Space or mid-fade at near-zero alpha).
+    public static func shouldToggleCollapse(toggle: Bool,
+                                            isExpanded: Bool,
+                                            isVisible: Bool,
+                                            isOnActiveSpace: Bool,
+                                            alphaValue: CGFloat,
+                                            isSameTarget: Bool) -> Bool {
+        toggle && isExpanded && isVisible && isOnActiveSpace && alphaValue > 0.5 && isSameTarget
+    }
+
+    /// A window that is ordered in (`isVisible`) on another Space does not jump
+    /// onto an active fullscreen Space via `orderFrontRegardless()` alone — it
+    /// must be ordered out and re-ordered in on the current Space.
+    public static func needsSpaceReattach(isVisible: Bool, isOnActiveSpace: Bool) -> Bool {
+        isVisible && !isOnActiveSpace
+    }
+
+    /// Suppress spurious auto-collapse when `windowDidResignKey` fires right
+    /// after opening over a fullscreen app, or while the pointer is still on
+    /// the card/chain during the settle window.
+    public static func shouldIgnoreResignKey(openedAt: CFTimeInterval,
+                                             now: CFTimeInterval,
+                                             pointerInsideCardOrChain: Bool,
+                                             graceWindow: CFTimeInterval = resignKeyGraceWindow) -> Bool {
+        let elapsed = now - openedAt
+        if elapsed < 0 { return false }
+        if elapsed < 0.25 { return true }
+        return elapsed < graceWindow && pointerInsideCardOrChain
+    }
+}

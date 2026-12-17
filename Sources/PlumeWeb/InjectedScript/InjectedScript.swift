@@ -64,7 +64,6 @@ public enum InjectedScript {
                     if (!txt || txt.indexOf(probe) !== 0) continue;
                     var fw = parseInt(window.getComputedStyle(nodes[q]).fontWeight, 10) || 400;
                     if (fw >= 600) return true;
-                    break;
                 }
             }
             var notes = row.querySelectorAll('.html-span > span, .html-span > div');

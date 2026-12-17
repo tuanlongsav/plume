@@ -100,7 +100,6 @@ public final class WebViewController: NSViewController {
         notifications.onRowMenu = { [weak self] body in self?.threadDeletion.handleRowMenu(body) }
         threadDeletion.attach(webView: wv, pageBridge: bridge)
         styling.attach(webView: wv, pageBridge: bridge)
-        styling.onChromeUpdate = onChromeUpdate
         downloads.onLoadingChanged = { [weak self] loading in
             self?.setLoading(loading, dimmed: false)
         }
@@ -136,7 +135,9 @@ public final class WebViewController: NSViewController {
                                       change: [NSKeyValueChangeKey: Any]?, context: UnsafeMutableRawPointer?) {
         if keyPath == #keyPath(WKWebView.title) {
             notifications.updateBadgeFromTitle(webView.title)
+            return
         }
+        super.observeValue(forKeyPath: keyPath, of: object, change: change, context: context)
     }
 
     // MARK: Loading & Navigation
@@ -155,6 +156,7 @@ public final class WebViewController: NSViewController {
     /// View ▸ Back to Chats. On facebook.com a link in a chat (a profile, a
     /// post) is same-site and leaves the window on a page with no chat list.
     public func goToChats() {
+        cancelPendingRetry()
         let onFacebook = ThreadURL.site(of: webView.url) == .facebook
         webView.load(URLRequest(url: onFacebook ? Plume.facebookMessagesURL : Plume.startURL))
     }
@@ -168,15 +170,22 @@ public final class WebViewController: NSViewController {
 
     // MARK: Chrome actions
 
-    public func reload() { webView.reload() }
+    public func reload() {
+        cancelPendingRetry()
+        webView.reload()
+    }
     public func goBack() { if webView.canGoBack { webView.goBack() } }
     public func goForward() { if webView.canGoForward { webView.goForward() } }
 
     /// Manual retry: drop any queued auto-retry so we don't fire twice.
     public func retry() {
+        cancelPendingRetry()
+        load()
+    }
+
+    private func cancelPendingRetry() {
         pendingRetry?.cancel()
         pendingRetry = nil
-        load()
     }
 
     public var canGoBack: Bool { webView.canGoBack }
@@ -319,66 +328,40 @@ extension WebViewController: WKNavigationDelegate {
         // Every allowed main-frame decision is recorded, so the attachment
         // expectation always belongs to the navigation that starts next.
         let mainFrame = navigationAction.targetFrame?.isMainFrame == true
-        guard let url = navigationAction.request.url else {
-            if mainFrame { attachmentNav.decided(isAttachment: false) }
-            decisionHandler(.allow); return
-        }
-        // Web content explicitly asked to download (e.g. an <a download> link).
-        if navigationAction.shouldPerformDownload {
-            decisionHandler(.download); return
-        }
-        // A user clicking an outbound link → hand off to the real browser,
-        // EXCEPT attachment-CDN links: allow those through so the response
-        // handler can inspect the MIME / Content-Disposition and download them.
-        // Non-web schemes are cancelled, not loaded over the Messenger page.
-        if navigationAction.navigationType == .linkActivated, !Plume.isInternal(url) {
-            if Plume.isAttachmentHost(url) {
-                if mainFrame { attachmentNav.decided(isAttachment: true) }
-                decisionHandler(.allow); return
-            }
+        switch WebNavigationPolicy.actionDecision(for: navigationAction) {
+        case .download:
+            decisionHandler(.download)
+        case .allowAttachment:
+            if mainFrame { attachmentNav.decided(isAttachment: true) }
+            decisionHandler(.allow)
+        case .openExternalAndCancel(let url):
             ExternalLinkOpener.open(url)
-            decisionHandler(.cancel); return
+            decisionHandler(.cancel)
+        case .allow:
+            if mainFrame { attachmentNav.decided(isAttachment: false) }
+            decisionHandler(.allow)
         }
-        if mainFrame { attachmentNav.decided(isAttachment: false) }
-        decisionHandler(.allow)
     }
 
     public func webView(_ webView: WKWebView,
                         decidePolicyFor navigationResponse: WKNavigationResponse,
                         decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-        if let url = navigationResponse.response.url {
-            let http = navigationResponse.response as? HTTPURLResponse
-            // Compare the disposition *type* (the token before ';'), per RFC
-            // 6266 — a filename like `inline; filename="q-attachment.pdf"` must
-            // not be treated as an attachment.
-            let dispositionType = (http?.value(forHTTPHeaderField: "Content-Disposition") ?? "")
-                .split(separator: ";").first?
-                .trimmingCharacters(in: .whitespaces).lowercased() ?? ""
-            // Download when the server forces it (any frame), or — for the main
-            // frame only — WebKit can't render the type or it's an attachment-CDN
-            // file. Sub-frame heuristics are gated so we don't grab an unrelated
-            // navigation. Inline HTML and images/video from fbcdn.net render as
-            // before.
-            // A main-frame response belongs to the latest main-frame
-            // navigation, the only one the tracker can have tagged.
-            let pendingAttachment = navigationResponse.isForMainFrame
-                && attachmentNav.responseForMainFrame()
-            if dispositionType == "attachment"
-                || (!navigationResponse.canShowMIMEType && navigationResponse.isForMainFrame)
-                || (Plume.isAttachmentHost(url) && navigationResponse.isForMainFrame) {
-                decisionHandler(.download); return
-            }
-            // An attachment link that redirected somewhere renderable (an
-            // expired link's error page, a login checkpoint) would otherwise
-            // commit over the live inbox — and the next bubble snapshot of an
-            // empty inbox deletes every bubble (AGENTS.md rule 4).
-            if pendingAttachment {
-                ExternalLinkOpener.open(url)
-                decisionHandler(.cancel); return
-            }
+        // A main-frame response belongs to the latest main-frame navigation,
+        // the only one the tracker can have tagged; always consume it here.
+        let pendingAttachment = navigationResponse.isForMainFrame
+            && attachmentNav.responseForMainFrame()
+        switch WebNavigationPolicy.responseDecision(for: navigationResponse,
+                                                    wasPendingAttachment: pendingAttachment) {
+        case .download:
+            decisionHandler(.download)
+        case .openExternalAndCancel(let url):
+            // An attachment link that redirected somewhere renderable would
+            // otherwise commit over the live inbox (AGENTS.md rule 4).
+            ExternalLinkOpener.open(url)
+            decisionHandler(.cancel)
+        case .allow:
+            decisionHandler(.allow)
         }
-        if navigationResponse.isForMainFrame { _ = attachmentNav.responseForMainFrame() }
-        decisionHandler(.allow)
     }
 
     // The two — and only two — points a navigation converts to a download.
@@ -408,14 +391,16 @@ extension WebViewController: WKNavigationDelegate {
     }
 
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        pendingRetry?.cancel()
-        pendingRetry = nil
+        cancelPendingRetry()
         hasLoadedOnce = true
         setContentState(.main)
         setLoading(false)
         styling.applyWebTheme()
-        followMessengerSite()
+        let redirected = followMessengerSite()
         onChromeUpdate?()
+        // Wait for the /messages/ redirect to finish before firing onPageReady,
+        // or restoreLastModeIfNeeded() would fire a second load right away.
+        if redirected { return }
         // Deliberately separate from onChromeUpdate: that also fires on a load
         // FAILURE (handleLoadFailure calls it), and anything hooked there for
         // "the page is ready" would burn its one shot while offline.
@@ -427,17 +412,19 @@ extension WebViewController: WKNavigationDelegate {
     /// Remember which site the account lives on, and take a login that lands
     /// on the Facebook feed on to the chat list. Full loads only: Facebook's
     /// own Home link routes in-page, never reaches didFinish, and is respected.
-    private func followMessengerSite() {
-        guard let url = webView.url, let site = ThreadURL.site(of: url) else { return }
+    /// Returns true when a redirect to `/messages/` was just started.
+    private func followMessengerSite() -> Bool {
+        guard let url = webView.url, let site = ThreadURL.site(of: url) else { return false }
         if ThreadURL.isMessagesSurface(url) {
             if Preferences.messengerSite != site { Preferences.messengerSite = site }
-            return
+            return false
         }
-        guard site == .facebook, ["", "/", "/home.php"].contains(url.path) else { return }
+        guard site == .facebook, ["", "/", "/home.php"].contains(url.path) else { return false }
         // Should /messages/ ever send us back here, this is not a loop.
-        if let last = lastFeedRedirect, Date().timeIntervalSince(last) < 30 { return }
+        if let last = lastFeedRedirect, Date().timeIntervalSince(last) < 30 { return false }
         lastFeedRedirect = Date()
         webView.load(URLRequest(url: Plume.facebookMessagesURL))
+        return true
     }
 
     // A failed *provisional* load (DNS/offline/TLS before any content).
@@ -570,8 +557,9 @@ extension WebViewController: WKUIDelegate {
                         initiatedByFrame frame: WKFrameInfo,
                         type: WKMediaCaptureType,
                         decisionHandler: @escaping (WKPermissionDecision) -> Void) {
-        decisionHandler(Plume.shouldAutoGrantCapture(originHost: origin.host,
-                                                     frameHost: frame.securityOrigin.host)
-                        ? .grant : .prompt)
+        decisionHandler(WebNavigationPolicy.mediaCapturePermission(
+            originHost: origin.host,
+            frameHost: frame.securityOrigin.host
+        ))
     }
 }

@@ -43,9 +43,11 @@ extension InjectedScript {
     /// Compact conversation/message density (only active when Compact is on).
     /// Padding only — the former `min-height` on every gridcell was dropped: a
     /// forced height on rows of a virtualised list fights its own measurement.
+    /// Keyed on `[dir="auto"]` rather than `span` so selector matching does
+    /// not inspect every icon/wrapper span during React pagination.
     public static let densityCSS = """
     [role="grid"] [role="row"] { padding-top: 2px; padding-bottom: 2px; }
-    [role="main"] [role="row"] [dir="auto"] > span { padding-top: 5px; padding-bottom: 5px; }
+    [role="main"] [role="row"] [dir="auto"] { padding-top: 4px; padding-bottom: 4px; }
     """
 
     /// Hide Messenger chrome inside the bubble card. Caprine (issue 1718) and

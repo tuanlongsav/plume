@@ -53,4 +53,45 @@ final class DelayedLadderTests: XCTestCase {
         XCTAssertNotEqual(firstGen, secondGen)
         XCTAssertEqual(generations, [secondGen])
     }
+
+    func testRetryGateSupersedesEarlierAttemptAndCancelsPendingRetry() {
+        let gate = RetryGate()
+        let first = gate.begin()
+        var fired: [String] = []
+        let done = expectation(description: "only latest retry fires")
+
+        gate.scheduleRetry(after: 0.03, token: first) {
+            fired.append("first")
+        }
+        let second = gate.begin()
+        XCTAssertFalse(gate.isCurrent(first))
+        XCTAssertTrue(gate.isCurrent(second))
+
+        // Scheduling with a stale token must be ignored immediately.
+        gate.scheduleRetry(after: 0.01, token: first) {
+            fired.append("stale")
+        }
+        gate.scheduleRetry(after: 0.02, token: second) {
+            fired.append("second")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { done.fulfill() }
+        }
+
+        wait(for: [done], timeout: 1.0)
+        XCTAssertEqual(fired, ["second"])
+    }
+
+    func testRetryGateCancelSuppressesScheduledRetry() {
+        let gate = RetryGate()
+        let token = gate.begin()
+        var fired = false
+        let settled = expectation(description: "cancelled retry does not fire")
+
+        gate.scheduleRetry(after: 0.02, token: token) { fired = true }
+        gate.cancel()
+        XCTAssertFalse(gate.isCurrent(token))
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.07) { settled.fulfill() }
+        wait(for: [settled], timeout: 1.0)
+        XCTAssertFalse(fired)
+    }
 }

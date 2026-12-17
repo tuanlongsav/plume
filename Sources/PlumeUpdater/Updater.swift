@@ -43,8 +43,10 @@ public final class Updater: NSObject, URLSessionDownloadDelegate {
     /// Set once the launch delay has passed; activation checks wait for it so
     /// the first launch does not hit the network while the page is loading.
     private var armed = false
-    /// A check, download or install is under way.
+    /// A check, offer modal, download or install is under way.
     private var busy = false
+    /// True while the modal update offer alert is on screen.
+    private var presentingOffer = false
     /// Check for Updates… was chosen during an automatic check, which then
     /// answers as a manual one would instead of ending in silence.
     private var manualAnswerWanted = false
@@ -59,7 +61,10 @@ public final class Updater: NSObject, URLSessionDownloadDelegate {
     // MARK: Entry points
 
     public func scheduleLaunchCheck() {
-        UpdateInstaller.removeLeftoverStaging()
+        let staging = UpdateInstaller.stagingURL
+        DispatchQueue.global(qos: .utility).async {
+            UpdateInstaller.removeLeftoverStaging(at: staging)
+        }
         showPostUpdateNoticeIfNeeded()
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.launchDelay) { [weak self] in
             self?.armed = true
@@ -71,40 +76,75 @@ public final class Updater: NSObject, URLSessionDownloadDelegate {
     public func checkIfDue() {
         guard armed, !busy, Preferences.autoUpdateCheck,
               UpdateSchedule.isDue(last: Preferences.lastUpdateCheck),
-              retryNotBefore.map({ Date() >= $0 }) ?? true,
-              Self.eligibility() == .ok
+              retryNotBefore.map({ Date() >= $0 }) ?? true
         else { return }
-        check(manual: false)
+        beginCheck(manual: false)
     }
 
     /// Plume ▸ Check for Updates…: always answers, ignores "Skip This Version".
     @objc public func checkNow(_ sender: Any?) {
         if busy {
             // A download or install has its window; a check has nothing on
-            // screen yet.
-            if let progress { progress.bringToFront() } else { manualAnswerWanted = true }
+            // screen yet. Do not queue a manual answer while the offer modal is
+            // already visible.
+            if let progress {
+                progress.bringToFront()
+            } else if !presentingOffer {
+                manualAnswerWanted = true
+            }
             return
         }
-        let eligibility = Self.eligibility()
-        guard eligibility == .ok else { explainIneligible(eligibility); return }
-        check(manual: true)
+        beginCheck(manual: true)
     }
 
     // MARK: Check
 
-    private func check(manual: Bool) {
-        guard let current = AppVersion.current else { return }
+    /// Hop onto the main run loop without executing modal `NSAlert.runModal()`
+    /// inside a `DispatchQueue.main` block (which would stall every other
+    /// `DispatchQueue.main.async` in the app while the modal is open), while
+    /// still waking an idle main run loop reliably from background queues.
+    private static func onRunLoop(_ work: @escaping () -> Void) {
+        DispatchQueue.main.async {
+            RunLoop.main.perform(work)
+        }
+    }
+
+    /// Evaluate code signature and disk writability off the main thread so
+    /// activation / launch checks never stall the UI.
+    private func beginCheck(manual: Bool) {
         busy = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let eligibility = Self.eligibility()
+            Self.onRunLoop { [weak self] in
+                guard let self else { return }
+                guard eligibility == .ok else {
+                    let answer = self.claimManualAnswer(manual)
+                    self.busy = false
+                    if answer { UpdateAlerts.presentIneligible(eligibility) }
+                    return
+                }
+                self.startFeedCheck(manual: manual)
+            }
+        }
+    }
+
+    private func startFeedCheck(manual: Bool) {
+        guard let current = AppVersion.current else {
+            _ = claimManualAnswer(manual)
+            busy = false
+            return
+        }
         let request = URLRequest(url: UpdateFeed.feedURL)
         session.dataTask(with: request) { [weak self] data, response, error in
-            Self.onRunLoop { self?.handleCheck(data: data, response: response, error: error,
-                                               current: current, manual: manual) }
+            Self.onRunLoop { [weak self] in
+                self?.handleCheck(data: data, response: response, error: error,
+                                  current: current, manual: manual)
+            }
         }.resume()
     }
 
     private func handleCheck(data: Data?, response: URLResponse?, error: Error?,
                              current: AppVersion, manual: Bool) {
-        busy = false
         let manual = claimManualAnswer(manual)
         let http = response as? HTTPURLResponse
         let status = http?.statusCode ?? 0
@@ -120,15 +160,18 @@ public final class Updater: NSObject, URLSessionDownloadDelegate {
         // 404: nothing published on this channel yet.
         if status == 404 {
             markChecked()
-            if manual { showUpToDate(current) }
+            busy = false
+            if manual { UpdateAlerts.presentUpToDate(current) }
             return
         }
         if status == 403 || status == 429 {
-            if manual { showFailure(.rateLimited) }
+            busy = false
+            if manual { UpdateAlerts.presentFailure(.rateLimited) }
             return
         }
         guard error == nil, status == 200, let data else {
-            if manual { showFailure(.checkFailed) }
+            busy = false
+            if manual { UpdateAlerts.presentFailure(.checkFailed) }
             return
         }
         let skipped = Preferences.skippedVersion.flatMap(AppVersion.init)
@@ -139,19 +182,27 @@ public final class Updater: NSObject, URLSessionDownloadDelegate {
         markChecked()
         switch decision {
         case .upToDate:
-            if manual { showUpToDate(current) }
+            busy = false
+            if manual { UpdateAlerts.presentUpToDate(current) }
         case .skipped:
-            break
+            busy = false
         case .malformed:
+            busy = false
             PlumeTrace.log("update: latest.json not understood")
-            if manual { showFailure(.checkFailed) }
+            if manual { UpdateAlerts.presentFailure(.checkFailed) }
         case .invalid(let version):
+            busy = false
             PlumeTrace.log("update: manifest rejected for \(version)")
-            if manual { showFailure(.invalidPackage) }
+            if manual { UpdateAlerts.presentFailure(.invalidPackage) }
         case .unsupported(let version, let minimum):
+            busy = false
             // Nothing to offer this Mac; an automatic check stays quiet.
-            if manual { showLatestNeedsNewerSystem(current, newer: version, needs: minimum) }
+            if manual {
+                UpdateAlerts.presentLatestNeedsNewerSystem(current, newer: version, needs: minimum)
+            }
         case .available(let candidate, let manifest):
+            // Keep `busy = true` while the modal offer is open; `offer` clears
+            // it if the user declines, or hands off to `startDownload`.
             offer(candidate, manifest: manifest, current: current, manual: manual)
         }
     }
@@ -168,32 +219,20 @@ public final class Updater: NSObject, URLSessionDownloadDelegate {
         retryNotBefore = nil
     }
 
-    /// URLSession calls back inside a main-queue block. A modal alert run
-    /// there would hold the main queue for as long as it is open, stalling
-    /// every `DispatchQueue.main` callback in the app; a run-loop block does not.
-    private static func onRunLoop(_ work: @escaping () -> Void) {
-        RunLoop.main.perform(work)
-    }
-
     private func offer(_ candidate: UpdateCandidate, manifest: UpdateManifest,
                        current: AppVersion, manual: Bool) {
-        let installed = L.t("Bạn đang dùng Plume \(current).", "You have Plume \(current).")
-        var buttons = [L.t("Cập nhật", "Update"), L.t("Để sau", "Later")]
-        if !manual { buttons.append(L.t("Bỏ qua phiên bản này", "Skip This Version")) }
-        switch AlertPresenter.presentModal(
-            title: L.t("Có bản \(candidate.title)", "\(candidate.title) is available"),
-            detail: candidate.notes.isEmpty ? installed : candidate.notes + "\n\n" + installed,
-            buttons: buttons,
-            userInitiated: manual
-        ) {
-        case .alertFirstButtonReturn:
+        presentingOffer = true
+        let choice = UpdateAlerts.presentOffer(candidate, current: current, manual: manual)
+        presentingOffer = false
+        switch choice {
+        case .update:
             Preferences.skippedVersion = nil
-            busy = true
             startDownload(candidate, manifest: manifest)
-        case .alertThirdButtonReturn:
+        case .skip:
             Preferences.skippedVersion = candidate.version.description
-        default:
-            break
+            busy = false
+        case .later:
+            busy = false
         }
     }
 
@@ -246,9 +285,12 @@ public final class Updater: NSObject, URLSessionDownloadDelegate {
             return
         }
         guard error == nil, let zip = downloadedZip else {
-            Self.onRunLoop { self.finishWithFailure(.downloadFailed, page: job.candidate.pageURL) }
+            Self.onRunLoop { [weak self] in
+                self?.finishWithFailure(.downloadFailed, page: job.candidate.pageURL)
+            }
             return
         }
+        downloadedZip = nil
         install(zip: zip, candidate: job.candidate, manifest: job.manifest)
     }
 
@@ -258,59 +300,61 @@ public final class Updater: NSObject, URLSessionDownloadDelegate {
         progress?.showInstalling()
         let installed = Bundle.main.bundleURL
         let staging = UpdateInstaller.stagingURL
-        // Hashing, unzipping and the signature check take a few seconds on a
-        // universal binary; keep them off the main thread.
-        DispatchQueue.global(qos: .userInitiated).async {
-            let result: Result<URL, UpdateFailure>
+        // Hashing, unzipping, signature verification and swapping (whose
+        // fallback may remove an old `.app`) stay off the main thread.
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let failure: UpdateFailure?
             do {
                 guard let key = UpdateKeys.publicKey else { throw UpdateFailure.invalidPackage }
                 let data = try Data(contentsOf: zip, options: .mappedIfSafe)
                 try UpdateVerifier.verifyArchive(data, manifest: manifest, publicKey: key)
                 let app = try UpdateInstaller.unpack(zip, into: staging)
                 try UpdateInstaller.verifyBundle(app, expected: candidate.version)
-                result = .success(app)
+                do {
+                    try UpdateInstaller.swap(app, into: installed)
+                } catch {
+                    PlumeTrace.log("update: swap failed: \(error)")
+                    throw UpdateFailure.installFailed
+                }
+                failure = nil
             } catch {
                 PlumeTrace.log("update: install rejected: \(error)")
-                try? FileManager.default.removeItem(at: staging)
-                result = .failure(error as? UpdateFailure ?? .invalidPackage)
+                UpdateInstaller.removeLeftoverStaging(at: staging)
+                failure = error as? UpdateFailure ?? .invalidPackage
             }
             try? FileManager.default.removeItem(at: zip.deletingLastPathComponent())
-            Self.onRunLoop {
-                switch result {
-                case .success(let app): self.swapAndRelaunch(staged: app, installed: installed,
-                                                             staging: staging, version: candidate.version,
-                                                             page: candidate.pageURL)
-                case .failure(let failure): self.finishWithFailure(failure, page: candidate.pageURL)
+            Self.onRunLoop { [weak self] in
+                guard let self else { return }
+                if let failure {
+                    self.finishWithFailure(failure, page: candidate.pageURL)
+                } else {
+                    self.relaunch(installed: installed, staging: staging,
+                                  version: candidate.version)
                 }
             }
         }
     }
 
-    /// Swap the verified app into place in one atomic rename, so there is
-    /// never a moment with no Plume.app; then quit and let a detached shell
-    /// reopen it. The running binary keeps working after its bundle moves.
-    private func swapAndRelaunch(staged: URL, installed: URL, staging: URL,
-                                 version: AppVersion, page: URL?) {
-        do {
-            try UpdateInstaller.swap(staged, into: installed)
-        } catch {
-            PlumeTrace.log("update: swap failed: \(error)")
-            try? FileManager.default.removeItem(at: staging)
-            finishWithFailure(.installFailed, page: page)
-            return
-        }
+    /// Quit and let a detached shell delete `staging` (now holding the old app)
+    /// and reopen `installed`. The running binary keeps working after its
+    /// bundle moves.
+    private func relaunch(installed: URL, staging: URL, version: AppVersion) {
         Preferences.pendingUpdateNotice = version.description
         do {
             try UpdateInstaller.launchRelaunchHelper(staging: staging, installed: installed)
         } catch {
-            // Installed but not relaunched: say so rather than quit silently.
+            // Installed, but the relaunch helper could not be spawned to clean
+            // `staging`; delete the replaced copy off the main thread before
+            // finishing and prompting the user to reopen manually.
+            DispatchQueue.global(qos: .utility).async {
+                UpdateInstaller.removeLeftoverStaging(at: staging)
+            }
             finishQuietly()
-            AlertPresenter.presentModal(
-                title: L.t("Đã cài Plume \(version)", "Plume \(version) is installed"),
-                detail: L.t("Thoát và mở lại Plume để dùng bản mới.", "Quit and reopen Plume to use it.")
-            )
+            UpdateAlerts.presentInstalledNeedsManualRelaunch(version)
             return
         }
+        busy = false
+        job = nil
         progress?.close()
         progress = nil
         NSApp.terminate(nil)
@@ -332,70 +376,18 @@ public final class Updater: NSObject, URLSessionDownloadDelegate {
         busy = false
         job = nil
         downloadTask = nil
-        if let zip = downloadedZip {
-            try? FileManager.default.removeItem(at: zip.deletingLastPathComponent())
+        if let zipDir = downloadedZip?.deletingLastPathComponent() {
+            DispatchQueue.global(qos: .utility).async {
+                try? FileManager.default.removeItem(at: zipDir)
+            }
         }
         downloadedZip = nil
         progress?.close()
         progress = nil
     }
 
-    // MARK: Alerts
-
     private func finishWithFailure(_ failure: UpdateFailure, page: URL?) {
         finishQuietly()
-        showFailure(failure, page: page)
-    }
-
-    /// `page` is the release's DMG, for installing by hand. A Mac too old for
-    /// this release gets no link: the DMG would not run there either.
-    private func showFailure(_ failure: UpdateFailure, page: URL? = nil) {
-        var target = page
-        if case .needsNewerSystem = failure { target = nil }
-        let buttons = target == nil ? [] : ["OK", L.t("Mở trang tải về", "Open Download Page")]
-        if AlertPresenter.presentModal(title: failure.title, detail: failure.detail,
-                                       buttons: buttons, style: .warning)
-            == .alertSecondButtonReturn, let target {
-            NSWorkspace.shared.open(target)
-        }
-    }
-
-    /// Only the latest release is read, so a version between it and this one
-    /// that still runs here is unknown (a Mac that missed the last release
-    /// for its macOS): never claim this is the newest for this Mac.
-    private func showLatestNeedsNewerSystem(_ current: AppVersion, newer: AppVersion,
-                                            needs minimum: String) {
-        AlertPresenter.presentModal(
-            title: L.t("Plume \(newer) cần macOS \(minimum) trở lên",
-                       "Plume \(newer) needs macOS \(minimum) or later"),
-            detail: L.t("Máy này đang dùng Plume \(current).", "This Mac has Plume \(current).")
-        )
-    }
-
-    private func showUpToDate(_ current: AppVersion) {
-        AlertPresenter.presentModal(
-            title: L.t("Bạn đang dùng bản mới nhất", "You're up to date"),
-            detail: L.t("Plume \(current) là phiên bản mới nhất.", "Plume \(current) is the newest version.")
-        )
-    }
-
-    private func explainIneligible(_ reason: Eligibility) {
-        let detail: String
-        switch reason {
-        case .ok: return
-        case .devBuild, .notDeveloperID:
-            detail = L.t("Đây là bản build cục bộ. Chỉ bản phát hành chính thức mới tự cập nhật.",
-                         "This is a local build. Only official releases update themselves.")
-        case .noPublicKey:
-            detail = L.t("Bản này chưa được cấu hình khoá cập nhật.",
-                         "This build has no update key configured.")
-        case .translocated, .readOnlyVolume:
-            detail = L.t("Plume đang chạy từ ảnh đĩa hoặc thư mục tải về. Hãy kéo Plume vào thư mục Applications rồi mở lại.",
-                         "Plume is running from a disk image or the Downloads folder. Move it to Applications and open it again.")
-        case .notWritable:
-            detail = L.t("Tài khoản này không có quyền ghi vào thư mục chứa Plume.",
-                         "This account cannot write to the folder Plume is in.")
-        }
-        showFailure(UpdateFailure.ineligible(detail))
+        UpdateAlerts.presentFailure(failure, page: page)
     }
 }

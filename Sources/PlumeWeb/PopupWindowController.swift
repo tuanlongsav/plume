@@ -14,6 +14,9 @@ import WebKit
 public final class PopupWindowController: NSWindowController {
 
     private static var registry: [PopupWindowController] = []
+    /// Shared across popup windows so an in-flight download survives if the
+    /// popup closes right after triggering it.
+    private static let downloads = AttachmentDownloadManager()
 
     /// WebKit requires the returned view to be built from exactly the
     /// configuration it passes in, which also shares the opener's session.
@@ -27,6 +30,7 @@ public final class PopupWindowController: NSWindowController {
 
     public let webView: WKWebView
     private var titleObservation: NSKeyValueObservation?
+    private var attachmentNav = AttachmentNavTracker()
 
     private static let minSize = NSSize(width: 360, height: 280)
 
@@ -96,6 +100,12 @@ extension PopupWindowController: WKUIDelegate, WKNavigationDelegate {
                         for navigationAction: WKNavigationAction,
                         windowFeatures: WKWindowFeatures) -> WKWebView? {
         let url = navigationAction.request.url
+        if let url, Plume.isAttachmentHost(url) {
+            if let navigation = webView.load(navigationAction.request) {
+                attachmentNav.loadedDirectly(ObjectIdentifier(navigation))
+            }
+            return nil
+        }
         if Plume.opensInPopup(url) {
             return Self.open(configuration: configuration, features: windowFeatures)
         }
@@ -106,12 +116,61 @@ extension PopupWindowController: WKUIDelegate, WKNavigationDelegate {
     public func webView(_ webView: WKWebView,
                         decidePolicyFor navigationAction: WKNavigationAction,
                         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        if navigationAction.navigationType == .linkActivated,
-           let url = navigationAction.request.url, !Plume.isInternal(url) {
+        let mainFrame = navigationAction.targetFrame?.isMainFrame == true
+        switch WebNavigationPolicy.actionDecision(for: navigationAction) {
+        case .download:
+            decisionHandler(.download)
+        case .allowAttachment:
+            if mainFrame { attachmentNav.decided(isAttachment: true) }
+            decisionHandler(.allow)
+        case .openExternalAndCancel(let url):
             ExternalLinkOpener.open(url)
-            decisionHandler(.cancel); return
+            decisionHandler(.cancel)
+        case .allow:
+            if mainFrame { attachmentNav.decided(isAttachment: false) }
+            decisionHandler(.allow)
         }
-        decisionHandler(.allow)
+    }
+
+    public func webView(_ webView: WKWebView,
+                        decidePolicyFor navigationResponse: WKNavigationResponse,
+                        decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        let pendingAttachment = navigationResponse.isForMainFrame
+            && attachmentNav.responseForMainFrame()
+        switch WebNavigationPolicy.responseDecision(for: navigationResponse,
+                                                    wasPendingAttachment: pendingAttachment) {
+        case .download:
+            decisionHandler(.download)
+        case .openExternalAndCancel(let url):
+            ExternalLinkOpener.open(url)
+            decisionHandler(.cancel)
+        case .allow:
+            decisionHandler(.allow)
+        }
+    }
+
+    public func webView(_ webView: WKWebView, navigationAction: WKNavigationAction,
+                        didBecome download: WKDownload) {
+        Self.downloads.beginDownload(download)
+    }
+
+    public func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse,
+                        didBecome download: WKDownload) {
+        Self.downloads.beginDownload(download)
+    }
+
+    public func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        if let navigation { _ = attachmentNav.started(ObjectIdentifier(navigation)) }
+    }
+
+    public func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
+                        withError error: Error) {
+        if let navigation { attachmentNav.failed(ObjectIdentifier(navigation)) }
+    }
+
+    public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!,
+                        withError error: Error) {
+        if let navigation { attachmentNav.failed(ObjectIdentifier(navigation)) }
     }
 
     // Same rule as the main window: only the call surfaces get camera/mic
@@ -121,8 +180,9 @@ extension PopupWindowController: WKUIDelegate, WKNavigationDelegate {
                         initiatedByFrame frame: WKFrameInfo,
                         type: WKMediaCaptureType,
                         decisionHandler: @escaping (WKPermissionDecision) -> Void) {
-        decisionHandler(Plume.shouldAutoGrantCapture(originHost: origin.host,
-                                                     frameHost: frame.securityOrigin.host)
-                        ? .grant : .prompt)
+        decisionHandler(WebNavigationPolicy.mediaCapturePermission(
+            originHost: origin.host,
+            frameHost: frame.securityOrigin.host
+        ))
     }
 }

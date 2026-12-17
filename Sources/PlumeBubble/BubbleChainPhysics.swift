@@ -29,6 +29,7 @@ final class BubbleChainPhysics {
     var onCardRedocked: () -> Void = {}
     var onWake: () -> Void = {}
     var onResetForeignScreenTicks: () -> Void = {}
+    var onDragStateChanged: () -> Void = {}
 
     init(screens: ScreenResolver) {
         self.screens = screens
@@ -138,7 +139,7 @@ final class BubbleChainPhysics {
     /// true when any target diameter changed (caller should wake the frame loop).
     @discardableResult
     func updateHover(at p: NSPoint) -> Bool {
-        let before = store.heads.map(\.hoverTarget)
+        let oldFocus = store.hoverFocus
         if store.isEmpty {
             store.hoverFocus = nil
         } else {
@@ -146,12 +147,19 @@ final class BubbleChainPhysics {
             store.hoverFocus = Chain.pickHoverFocus(point: p, probes: probes,
                                                     currentFocus: store.hoverFocus)
         }
-        applyHoverFromFocus()
+        // Fast path: when hover focus is unchanged while not dragging, target
+        // diameters cannot change either — skip recalculation and allocations.
+        if store.hoverFocus == oldFocus {
+            syncBubbleClickThrough()
+            return false
+        }
+        let changed = applyHoverFromFocus()
         syncBubbleClickThrough()
-        return before != store.heads.map(\.hoverTarget)
+        return changed
     }
 
-    func applyHoverFromFocus() {
+    @discardableResult
+    func applyHoverFromFocus() -> Bool {
         let targets = Chain.hoverTargets(
             count: store.count,
             focus: store.hoverFocus,
@@ -159,9 +167,14 @@ final class BubbleChainPhysics {
             openIndex: store.lastOpenedIndex,
             dragging: dragging
         )
+        var changed = false
         for i in store.indices {
-            store[i].hoverTarget = targets[i]
+            if store[i].hoverTarget != targets[i] {
+                store[i].hoverTarget = targets[i]
+                changed = true
+            }
         }
+        return changed
     }
 
     /// Diameter used for chain *spacing* — hover targets, not the animating
@@ -443,6 +456,7 @@ final class BubbleChainPhysics {
         dragGrabOffset = NSPoint(x: store[i].centre.x - grab.x, y: store[i].centre.y - grab.y)
         dragSamples = [(grab, CACurrentMediaTime())]
         onResetForeignScreenTicks()
+        onDragStateChanged()
         PlumeTrace.log("\n===== dragBegan head=\(PlumeTrace.p(store[i].centre)) screen=\(PlumeTrace.r(screens.nearest(to: store[i].centre).frame)) =====")
         onWake()
     }
@@ -465,6 +479,7 @@ final class BubbleChainPhysics {
     func endDrag(velocity: NSPoint) {
         guard dragging else { return }   // idempotent; a stray call is a no-op
         dragging = false
+        onDragStateChanged()
         store.heads.forEach { chip(of: $0.panel)?.cancelPress() }
         let a = min(store.anchorIndex, max(0, store.count - 1))
         guard store.indices.contains(a) else { return }

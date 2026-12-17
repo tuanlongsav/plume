@@ -1,5 +1,6 @@
 import AppKit
 import PlumeUI
+import QuartzCore
 
 // MARK: - Panels
 
@@ -18,7 +19,11 @@ final class BubbleCardPanel: OverlayPanel {
         super.init(contentRect: contentRect,
                    styleMask: [.titled, .closable, .resizable,
                                .fullSizeContentView, .nonactivatingPanel])
-        becomesKeyOnlyIfNeeded = true       // key for the composer, not on every click
+        // The panel is already `.nonactivatingPanel`, so becoming key never
+        // activates Plume or pulls the user out of a fullscreen Space; keeping
+        // `becomesKeyOnlyIfNeeded = false` ensures clicks anywhere inside the
+        // WKWebView reliably receive keyboard focus over fullscreen apps.
+        becomesKeyOnlyIfNeeded = false
         title = "Plume"                     // never the contact's name
         titleVisibility = .hidden
         titlebarAppearsTransparent = true
@@ -60,6 +65,8 @@ final class BubblePanel: OverlayPanel {
 /// owns the window. Ignores mouse so it never steals clicks from the chips.
 final class BubbleTetherPanel: OverlayPanel {
     private let tether = TetherView(frame: .zero)
+    private var lastFrom: NSPoint?
+    private var lastTo: NSPoint?
 
     init() {
         super.init(contentRect: NSRect(x: 0, y: 0, width: 8, height: 8),
@@ -71,50 +78,87 @@ final class BubbleTetherPanel: OverlayPanel {
 
     /// `from` = bubble attachment (screen), `to` = card attachment (screen).
     func update(from: NSPoint, to: NSPoint) {
+        if isVisible, let lastFrom, let lastTo,
+           abs(lastFrom.x - from.x) < 0.25, abs(lastFrom.y - from.y) < 0.25,
+           abs(lastTo.x - to.x) < 0.25, abs(lastTo.y - to.y) < 0.25 {
+            return
+        }
+        lastFrom = from
+        lastTo = to
+
         let pad: CGFloat = 16
         let minX = min(from.x, to.x) - pad
         let minY = min(from.y, to.y) - pad
         let w = max(max(from.x, to.x) - minX + pad, 4)
         let h = max(max(from.y, to.y) - minY + pad, 4)
         let frame = NSRect(x: minX, y: minY, width: w, height: h)
-        setFrame(frame, display: false)
-        tether.start = NSPoint(x: from.x - minX, y: from.y - minY)
-        tether.end = NSPoint(x: to.x - minX, y: to.y - minY)
-        tether.needsDisplay = true
+        if self.frame != frame {
+            setFrame(frame, display: false)
+        }
+        tether.setEndpoints(
+            start: NSPoint(x: from.x - minX, y: from.y - minY),
+            end: NSPoint(x: to.x - minX, y: to.y - minY)
+        )
         // Don't orderFront every frame — that reshuffles the bubble stack and
         // can leave heads behind the card. Only assert when first shown.
         if !isVisible { orderFrontRegardless() }
     }
 
-    func hide() { orderOut(nil) }
+    func hide() {
+        lastFrom = nil
+        lastTo = nil
+        orderOut(nil)
+    }
 }
 
+/// GPU-accelerated cord using `CAShapeLayer` instead of per-frame CPU `draw(_:)`.
 final class TetherView: NSView {
-    var start: NSPoint = .zero
-    var end: NSPoint = .zero
+    private let cordLayer = CAShapeLayer()
+    private let dotsLayer = CAShapeLayer()
 
     override var isOpaque: Bool { false }
 
-    override func draw(_ dirtyRect: NSRect) {
-        let path = NSBezierPath()
-        path.move(to: start)
-        // Soft cord: bow slightly toward the midpoint so it reads as a string,
-        // not a rigid ruler.
-        let mid = NSPoint(x: (start.x + end.x) / 2,
-                          y: (start.y + end.y) / 2)
-        let ctrl1 = NSPoint(x: start.x, y: mid.y)
-        let ctrl2 = NSPoint(x: end.x, y: mid.y)
-        path.curve(to: end, controlPoint1: ctrl1, controlPoint2: ctrl2)
-        NSColor.controlAccentColor.withAlphaComponent(0.55).setStroke()
-        path.lineWidth = 2
-        path.lineCapStyle = .round
-        path.stroke()
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        cordLayer.fillColor = nil
+        cordLayer.lineWidth = 2
+        cordLayer.lineCap = .round
+        layer?.addSublayer(cordLayer)
+        layer?.addSublayer(dotsLayer)
+        refreshColors()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func setEndpoints(start: NSPoint, end: NSPoint) {
+        let mid = CGPoint(x: (start.x + end.x) / 2, y: (start.y + end.y) / 2)
+        let cord = CGMutablePath()
+        cord.move(to: start)
+        cord.addCurve(to: end,
+                      control1: CGPoint(x: start.x, y: mid.y),
+                      control2: CGPoint(x: end.x, y: mid.y))
 
         let dot: CGFloat = 5
-        for p in [start, end] {
-            let r = NSRect(x: p.x - dot / 2, y: p.y - dot / 2, width: dot, height: dot)
-            NSColor.controlAccentColor.withAlphaComponent(0.75).setFill()
-            NSBezierPath(ovalIn: r).fill()
+        let dots = CGMutablePath()
+        dots.addEllipse(in: CGRect(x: start.x - dot / 2, y: start.y - dot / 2, width: dot, height: dot))
+        dots.addEllipse(in: CGRect(x: end.x - dot / 2, y: end.y - dot / 2, width: dot, height: dot))
+
+        CATransaction.withoutAnimation {
+            cordLayer.path = cord
+            dotsLayer.path = dots
         }
+    }
+
+    private func refreshColors() {
+        withEffectiveAppearance {
+            cordLayer.strokeColor = NSColor.controlAccentColor.withAlphaComponent(0.55).cgColor
+            dotsLayer.fillColor = NSColor.controlAccentColor.withAlphaComponent(0.75).cgColor
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshColors()
     }
 }
