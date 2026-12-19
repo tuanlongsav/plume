@@ -10,6 +10,10 @@ cập nhật — viết cho người dùng, bằng tiếng Việt.
   hiện danh sách hội thoại; trang tự tải lại nếu bộ hiển thị web bị macOS dừng.
 - Danh sách hội thoại ở chế độ bong bóng có thêm các mục Tất cả, Chưa đọc và
   Nhóm, lấy đủ các đoạn chat nhóm từ mục Nhóm của Messenger.
+- Chat cộng đồng (các kênh trong nhóm) nay hiện cả trong chế độ bong bóng,
+  không chỉ ở danh sách của cửa sổ chính.
+- Menu chuột phải trên bong bóng và trong cửa sổ chat nổi nay hiện ngay trên
+  ứng dụng đang mở toàn màn hình, không phải quay về màn hình chính mới thấy.
 
 ## 1.5 — 2026-12-17
 

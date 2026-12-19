@@ -15,6 +15,8 @@ public enum ThreadURL {
     /// Thread namespaces, relative to the site's messages root. A
     /// conversation lives under one of these, followed by its id.
     private static let namespaces = ["t/", "e2ee/t/", "marketplace/t/"]
+    /// A community's chats: `c/<folder id>/t/<thread id>`.
+    private static let communityPrefix = "c/"
 
     public enum Site: Equatable {
         case messenger, facebook
@@ -57,6 +59,15 @@ public enum ThreadURL {
         let root = site.messagesRoot
         guard url.path.hasPrefix(root) else { return nil }
         let tail = url.path.dropFirst(root.count)
+        // Community chats (a group's channels) sit one level deeper, under
+        // their community's folder: `c/<folder>/t/<thread>/`. Without this
+        // the row was read and then dropped, so the channel showed in the
+        // chat list but never in bubble mode.
+        if tail.hasPrefix(communityPrefix) {
+            let parts = tail.dropFirst(communityPrefix.count).split(separator: "/")
+            guard parts.count >= 3, parts[1] == "t" else { return nil }
+            return URL(string: "\(origin(for: site, host: host))\(root)\(communityPrefix)\(parts[0])/t/\(parts[2])/")
+        }
         for namespace in namespaces where tail.hasPrefix(namespace) {
             let rest = tail.dropFirst(namespace.count)
             guard let id = rest.split(separator: "/").first.map(String.init),

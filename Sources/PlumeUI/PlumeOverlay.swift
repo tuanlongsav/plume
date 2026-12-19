@@ -85,25 +85,73 @@ public enum PlumeOverlay {
 /// Raises AppKit menu windows above Plume's `.screenSaver` bubbles. Without
 /// this, `NSMenu.popUp` opens at `.popUpMenu` (~101) and is invisible under
 /// the chain — which looks exactly like "right-click does nothing".
+///
+/// Over another app's fullscreen Space there is a second trap: Plume is not
+/// the active app (bubble panels never activate it, by design), so AppKit
+/// orders a menu window onto Plume's own desktop Space. Raising its level
+/// there does nothing for the user, who only saw the menu after going back
+/// to the desktop. A window already ordered onto the wrong Space keeps that
+/// association until it is ordered out, so a stranded menu window is ordered
+/// out and back in after it gets the overlay's Space behaviour — the same
+/// remedy `BubbleCardCoordinator` uses for the card.
 public final class ChipMenuLift: NSObject, NSMenuDelegate {
     /// NSMenu.delegate is weak; this keeps the one stateless instance alive.
     public static let shared = ChipMenuLift()
 
     public func menuWillOpen(_ menu: NSMenu) {
         ChipMenuLift.elevateOpenMenus()
-        // Submenus / delayed presentation need another pass next turn.
-        DispatchQueue.main.async { ChipMenuLift.elevateOpenMenus() }
+        // The menu window usually appears only after this returns; another
+        // pass once it is on screen. Event tracking runs its own run-loop
+        // mode, so schedule there explicitly.
+        ChipMenuLift.elevateSoon()
+    }
+
+    /// Menus Plume does not create — WebKit's context menu in the chat card,
+    /// AppKit's text-field menus — have no delegate of ours. While bubble mode
+    /// is up, lift every menu as it starts tracking. Installed once; costs
+    /// nothing between menus.
+    public static func observeAllMenus() {
+        _ = observer
+    }
+
+    private static let observer: NSObjectProtocol = NotificationCenter.default.addObserver(
+        forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil
+    ) { _ in
+        guard PlumeOverlay.isActive else { return }
+        elevateOpenMenus()
+        elevateSoon()
+    }
+
+    private static func elevateSoon() {
+        RunLoop.main.perform(inModes: [.eventTracking, .common]) {
+            elevateOpenMenus()
+        }
     }
 
     public static func elevateOpenMenus() {
         let target = PlumeOverlay.modalLevel
         let behavior = PlumeOverlay.collectionBehavior
         for window in NSApp.windows where isTrackingMenuWindow(window) {
+            // Also on hidden menu windows AppKit keeps for reuse: one that
+            // already carries the overlay behaviour is ordered in on the
+            // right Space to begin with.
             if window.level != target { window.level = target }
             if window.collectionBehavior != behavior { window.collectionBehavior = behavior }
             if window.hidesOnDeactivate { window.hidesOnDeactivate = false }
+            // Never order in a menu window that is not showing a menu: that
+            // would put an empty menu frame on screen.
+            guard window.isVisible else { continue }
+            if needsSpaceReattach(isVisible: window.isVisible, isOnActiveSpace: window.isOnActiveSpace) {
+                window.orderOut(nil)
+            }
             window.orderFrontRegardless()
         }
+    }
+
+    /// A visible menu window that is not on the Space the user is looking at
+    /// was ordered onto Plume's desktop Space, not over the fullscreen app.
+    public static func needsSpaceReattach(isVisible: Bool, isOnActiveSpace: Bool) -> Bool {
+        isVisible && !isOnActiveSpace
     }
 
     /// Match AppKit popup/submenu tracking windows without touching unrelated

@@ -27,6 +27,9 @@ public final class ChatBubbleController: NSObject, OverlayHost {
         let c = ChatBubbleController(bridge: bridge, onExit: onExit)
         shared = c
         PlumeOverlay.activeHost = c
+        // Right-click menus — ours and WebKit's in the card — must open over a
+        // fullscreen app too, not on Plume's desktop Space.
+        ChipMenuLift.observeAllMenus()
         c.build(conversations)
         return c
     }

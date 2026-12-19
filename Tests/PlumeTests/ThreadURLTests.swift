@@ -99,4 +99,24 @@ final class ThreadURLTests: XCTestCase {
         }
         XCTAssertFalse(ThreadURL.isMessagesSurface(nil))
     }
+    // A community's chats (the "channels" of a group) live under their
+    // community folder; they were read from the list and then dropped.
+    func testCommunityChats() {
+        XCTAssertEqual(
+            ThreadURL.canonical(from: URL(string: "https://www.facebook.com/messages/c/555/t/9001/?x=1")!),
+            URL(string: "https://www.facebook.com/messages/c/555/t/9001/"))
+        XCTAssertEqual(
+            ThreadURL.canonical(from: URL(string: "https://www.messenger.com/c/555/t/9001")!),
+            URL(string: "https://www.messenger.com/c/555/t/9001/"))
+        XCTAssertEqual(ThreadURL.id(from: URL(string: "https://www.facebook.com/messages/c/555/t/9001/")),
+                       "9001")
+        XCTAssertTrue(ThreadURL.isThread(URL(string: "https://www.facebook.com/messages/c/555/t/9001/")))
+        // The community's own page, or anything malformed, is not a thread.
+        for s in ["https://www.facebook.com/messages/c/555/",
+                  "https://www.facebook.com/messages/c/555/t/",
+                  "https://www.facebook.com/messages/c/555/x/9001/",
+                  "https://www.facebook.com/messages/c/"] {
+            XCTAssertNil(ThreadURL.canonical(from: URL(string: s)!), s)
+        }
+    }
 }
