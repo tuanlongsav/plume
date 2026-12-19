@@ -69,6 +69,23 @@ public struct BubbleConversation: Equatable {
         time = ""
     }
 
+    /// The same conversation with its unread flag changed.
+    public func withUnread(_ unread: Bool) -> BubbleConversation {
+        BubbleConversation(url: url, name: name, avatar: avatar, unread: unread,
+                           preview: preview, time: time)
+    }
+
+    /// The same conversation with blanks (avatar, preview, timestamp, a
+    /// placeholder name) taken from another read of it.
+    public func filled(from other: BubbleConversation) -> BubbleConversation {
+        BubbleConversation(url: url,
+                           name: name == "Messenger" && other.name != "Messenger" ? other.name : name,
+                           avatar: avatar ?? other.avatar,
+                           unread: unread,
+                           preview: preview.isEmpty ? other.preview : preview,
+                           time: time.isEmpty ? other.time : time)
+    }
+
     public init?(raw: Raw) {
         guard let thread = ThreadURL.canonical(from: URL(string: raw.href)) else { return nil }
         url = thread
@@ -80,9 +97,67 @@ public struct BubbleConversation: Equatable {
     }
 }
 
-/// The tabs above the bubble picker's list. Each one is Messenger's own inbox
-/// filter, clicked in the page, so a tab lists every matching chat and not
-/// just the ones already loaded into the snapshot.
-public enum InboxFilter: String, CaseIterable {
-    case all, unread, groups
+/// One on-demand read of Messenger's chat list together with where the list
+/// was: which tab above it was selected, which tabs it offered, and whether
+/// it was a community's channel list rather than the inbox. Taken in a
+/// single page call so the rows and their context cannot drift apart.
+public struct ConversationSnapshot: Equatable {
+    public let items: [BubbleConversation]
+    /// `all`, `unread`, `groups`, `communities`, or empty when none was seen.
+    public let activeTab: String
+    public let availableTabs: [String]
+    public let inCommunityFolder: Bool
+    public let pageURL: URL?
+
+    public init(items: [BubbleConversation], activeTab: String = "",
+                availableTabs: [String] = [], inCommunityFolder: Bool = false,
+                pageURL: URL? = nil) {
+        self.items = items
+        self.activeTab = activeTab
+        self.availableTabs = availableTabs
+        self.inCommunityFolder = inCommunityFolder
+        self.pageURL = pageURL
+    }
+
+    /// Lenient like `BubbleConversation.Raw`: one malformed row, or a key a
+    /// future page script drops, must not empty the whole snapshot.
+    public struct Raw: Decodable {
+        public let items: [BubbleConversation.Raw]
+        public let activeTab: String
+        public let availableTabs: [String]
+        public let inCommunityFolder: Bool
+        public let url: String
+
+        private struct Lossy: Decodable {
+            let raw: BubbleConversation.Raw?
+            init(from decoder: Decoder) throws { raw = try? BubbleConversation.Raw(from: decoder) }
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            items = ((try? c.decodeIfPresent([Lossy].self, forKey: .items)) ?? []).compactMap(\.raw)
+            activeTab = (try? c.decodeIfPresent(String.self, forKey: .activeTab)) ?? ""
+            availableTabs = (try? c.decodeIfPresent([String].self, forKey: .availableTabs)) ?? []
+            inCommunityFolder = (try? c.decodeIfPresent(Bool.self, forKey: .inCommunityFolder)) ?? false
+            url = (try? c.decodeIfPresent(String.self, forKey: .url)) ?? ""
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case items, activeTab, availableTabs, inCommunityFolder, url
+        }
+    }
+
+    public init(raw: Raw) {
+        self.init(items: raw.items.compactMap(BubbleConversation.init(raw:)),
+                  activeTab: raw.activeTab,
+                  availableTabs: raw.availableTabs,
+                  inCommunityFolder: raw.inCommunityFolder,
+                  pageURL: URL(string: raw.url))
+    }
+
+    /// Where these rows belong in `UnifiedConversationStore`; nil when they
+    /// belong nowhere (the Unread tab).
+    public var partition: ConversationPartition? {
+        UnifiedConversationStore.classify(conversations: items, activeTab: activeTab, pageURL: pageURL)
+    }
 }

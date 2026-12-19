@@ -119,4 +119,44 @@ final class ThreadURLTests: XCTestCase {
             XCTAssertNil(ThreadURL.canonical(from: URL(string: s)!), s)
         }
     }
+
+    // An end-to-end encrypted channel nests `e2ee/` the way inbox threads do.
+    func testEncryptedCommunityChats() {
+        XCTAssertEqual(
+            ThreadURL.canonical(from: URL(string: "https://www.facebook.com/messages/c/555/e2ee/t/9002/?x=1")!),
+            URL(string: "https://www.facebook.com/messages/c/555/e2ee/t/9002/"))
+        XCTAssertEqual(
+            ThreadURL.canonical(from: URL(string: "https://www.messenger.com/c/555/e2ee/t/9002")!),
+            URL(string: "https://www.messenger.com/c/555/e2ee/t/9002/"))
+        XCTAssertEqual(ThreadURL.id(from: URL(string: "https://www.facebook.com/messages/c/555/e2ee/t/9002/")),
+                       "9002")
+        XCTAssertNil(ThreadURL.canonical(from: URL(string: "https://www.facebook.com/messages/c/555/e2ee/")!))
+        XCTAssertNil(ThreadURL.canonical(from: URL(string: "https://www.facebook.com/messages/c/555/e2ee/t/")!))
+    }
+
+    // Snapshots taken on a community's pages are its channel list, not the
+    // inbox; bubble mode files them apart by this.
+    func testCommunityFolder() {
+        let yes = [
+            ("https://www.facebook.com/messages/c/555/", "555"),
+            ("https://www.facebook.com/messages/c/555/t/9001/", "555"),
+            ("https://www.facebook.com/messages/c/555/e2ee/t/9002/", "555"),
+            ("https://www.messenger.com/c/777", "777"),
+            ("https://www.messenger.com/c/777/t/1/", "777"),
+        ]
+        for (s, folder) in yes {
+            XCTAssertEqual(ThreadURL.communityFolder(from: URL(string: s)), folder, s)
+            XCTAssertTrue(ThreadURL.isCommunity(URL(string: s)), s)
+        }
+        for s in ["https://www.facebook.com/messages/t/555/",
+                  "https://www.facebook.com/messages/c/",
+                  "https://www.facebook.com/c/555/",          // not under /messages on facebook.com
+                  "https://www.messenger.com/t/555/",
+                  "https://evilfacebook.com/messages/c/555/",
+                  "https://example.com/c/555/"] {
+            XCTAssertNil(ThreadURL.communityFolder(from: URL(string: s)), s)
+            XCTAssertFalse(ThreadURL.isCommunity(URL(string: s)), s)
+        }
+        XCTAssertNil(ThreadURL.communityFolder(from: nil))
+    }
 }

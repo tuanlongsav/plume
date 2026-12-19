@@ -260,6 +260,15 @@ public final class WebViewController: NSViewController {
         pageBridge.fetchConversations(limit: limit, completion: completion)
     }
 
+    public func fetchConversationSnapshot(limit: Int,
+                                          completion: @escaping (ConversationSnapshot?) -> Void) {
+        pageBridge.fetchConversationSnapshot(limit: limit, completion: completion)
+    }
+
+    public func switchSidebar(to target: String, completion: @escaping (Bool) -> Void) {
+        pageBridge.switchSidebar(to: target, completion: completion)
+    }
+
     public var canDeleteCurrentConversation: Bool {
         threadDeletion.canDeleteCurrentConversation
     }

@@ -26,9 +26,14 @@ final class MainBubblePageBridge: BubblePageBridge {
         controller.pageBridge.expandConversationList(completion: completion)
     }
 
-    func setInboxFilter(_ filter: InboxFilter, completion: @escaping (Bool) -> Void) {
+    func fetchConversationSnapshot(limit: Int, completion: @escaping (ConversationSnapshot?) -> Void) {
+        guard let controller else { completion(nil); return }
+        controller.fetchConversationSnapshot(limit: limit, completion: completion)
+    }
+
+    func switchSidebar(to target: String, completion: @escaping (Bool) -> Void) {
         guard let controller else { completion(false); return }
-        controller.pageBridge.setInboxFilter(filter, completion: completion)
+        controller.switchSidebar(to: target, completion: completion)
     }
 
     func deleteConversation(_ conversation: BubbleConversation, completion: @escaping (Bool) -> Void) {
@@ -46,9 +51,10 @@ final class MainBubblePageBridge: BubblePageBridge {
         controller.pageBridge.injectThreadHelpers(completion: completion)
     }
 
-    func openThread(url: URL, force: Bool, completion: @escaping (Bool) -> Void) {
+    func openThread(url: URL, force: Bool, preferredSource: String?, completion: @escaping (Bool) -> Void) {
         guard let controller else { completion(false); return }
-        controller.pageBridge.openThread(url: url, force: force, completion: completion)
+        controller.pageBridge.openThread(url: url, force: force, preferredSource: preferredSource,
+                                         completion: completion)
     }
 
     func scrollToLatest(completion: @escaping (_ settled: Bool) -> Void) {

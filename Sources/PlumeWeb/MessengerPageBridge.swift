@@ -97,13 +97,36 @@ public final class MessengerPageBridge {
         }
     }
 
-    /// Click Messenger's own tab above the chat list. `false` when the page
-    /// has no such tab (or no helper yet), so the caller can say so.
-    public func setInboxFilter(_ filter: InboxFilter, completion: @escaping (Bool) -> Void) {
-        guard let webView, let kind = InjectedScript.stringLiteral(filter.rawValue) else {
+    /// The list together with where it is (tab, community folder), in one
+    /// call. Falls back to the bare list on a page whose script predates
+    /// `__plumeConvSnapshot`. `nil` only when nothing could be read.
+    public func fetchConversationSnapshot(limit: Int,
+                                          completion: @escaping (ConversationSnapshot?) -> Void) {
+        guard let webView else { completion(nil); return }
+        let n = max(1, limit)
+        let js = "window.__plumeConvSnapshot ? window.__plumeConvSnapshot(\(n)) : null"
+        webView.evaluateJavaScript(js) { [weak self] result, _ in
+            if let json = result as? String, let data = json.data(using: .utf8),
+               let raw = try? JSONDecoder().decode(ConversationSnapshot.Raw.self, from: data) {
+                completion(ConversationSnapshot(raw: raw))
+                return
+            }
+            guard let self else { completion(nil); return }
+            self.fetchConversations(limit: n) { [weak self] convos in
+                completion(convos.isEmpty ? nil
+                           : ConversationSnapshot(items: convos, pageURL: self?.webView?.url))
+            }
+        }
+    }
+
+    /// Show another list in the sidebar: `all`, `unread`, `groups`,
+    /// `communities`, `chats` or `community:<folder>`. `false` when the page
+    /// has nothing to click for it (or no helper yet).
+    public func switchSidebar(to target: String, completion: @escaping (Bool) -> Void) {
+        guard let webView, let arg = InjectedScript.stringLiteral(target) else {
             completion(false); return
         }
-        webView.evaluateJavaScript("!!(window.__plumeInboxFilter && window.__plumeInboxFilter(\(kind)))") { result, _ in
+        webView.evaluateJavaScript("!!(window.__plumeSwitchSidebar && window.__plumeSwitchSidebar(\(arg)))") { result, _ in
             completion((result as? Bool) == true)
         }
     }
@@ -156,10 +179,14 @@ public final class MessengerPageBridge {
         }
     }
 
-    public func openThread(url: URL, force: Bool, completion: @escaping (Bool) -> Void) {
+    /// Click the thread's row; `preferredSource` names the list to show
+    /// first when the row is not in the one on screen.
+    public func openThread(url: URL, force: Bool, preferredSource: String? = nil,
+                           completion: @escaping (Bool) -> Void) {
         guard let webView else { completion(false); return }
-        webView.callAsyncJavaScript("return await window.__plumeOpenThreadRetry(href, force);",
-                                    arguments: ["href": url.absoluteString, "force": force],
+        webView.callAsyncJavaScript("return await window.__plumeOpenThreadRetry(href, force, source);",
+                                    arguments: ["href": url.absoluteString, "force": force,
+                                                "source": preferredSource ?? ""],
                                     in: nil, in: .page) { result in
             completion((try? result.get()) as? Bool ?? false)
         }

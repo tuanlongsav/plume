@@ -21,28 +21,162 @@ extension InjectedScript {
     })(typeof window !== "undefined" ? window : this);
     """#
 
-    /// Recognising the tabs above Messenger's chat list ("All", "Unread",
-    /// "Groups"). No DOM in here, so the tests run it in a bare JSContext.
-    /// Exact, accent-folded labels only: "Nhóm" must never match a chat named
-    /// "Nhóm bạn thân", and "Communities" is not a tab the picker offers.
-    public static let inboxFilterMatchJS = #"""
+    /// Recognising the controls above Messenger's chat list: its tabs ("All",
+    /// "Unread", "Groups", "Communities") and the way back to the chats from a
+    /// community's channel list. No DOM in here, so the tests run it in a bare
+    /// JSContext. Exact, accent-folded labels only: "Nhóm" must never match a
+    /// chat named "Nhóm bạn thân".
+    public static let inboxNavMatchJS = #"""
     (function (g) {
         \#(InjectedScript.normJS)
+        var KINDS = ["all", "unread", "groups", "communities", "chatsNav"];
         var LABELS = {
-            all: ["all", "tat ca"],
+            all: ["all", "tat ca", "inbox", "hop thu"],
             unread: ["unread", "chua doc"],
-            groups: ["groups", "nhom"]
+            groups: ["groups", "nhom"],
+            communities: ["communities", "cong dong"],
+            chatsNav: ["chats", "doan chat", "back to chats", "quay lai doan chat", "inbox", "hop thu"]
         };
-        g.__plumeInboxFilterLabels = {
+        g.__plumeInboxNavLabels = {
             kindOf: function (label) {
                 var n = norm(label);
-                for (var k in LABELS) {
-                    if (LABELS.hasOwnProperty(k) && LABELS[k].indexOf(n) !== -1) return k;
+                for (var i = 0; i < KINDS.length; i++) {
+                    if (LABELS[KINDS[i]].indexOf(n) !== -1) return KINDS[i];
                 }
                 return "";
+            },
+            is: function (label, kind) {
+                return !!LABELS[kind] && LABELS[kind].indexOf(norm(label)) !== -1;
             }
         };
     })(typeof window !== "undefined" ? window : this);
+    """#
+
+    /// Reading and switching which list the sidebar shows, for bubble mode's
+    /// unified scan and for opening a chat whose row is in another list. On
+    /// demand only. Looks in the navigation landmarks, never in the open
+    /// conversation, the top bar or the rows themselves, and only at exact
+    /// labels; a tab already selected is not clicked again. Part of
+    /// `threadHelpersJS`, so a page whose document-start script predates it
+    /// gets it with the helpers.
+    public static let sidebarNavJS = #"""
+    (function () {
+        function folderOfPath(path) {
+            var m = /^\/(?:messages\/)?c\/([^\/?#]+)/.exec(String(path || ""));
+            return m ? m[1] : "";
+        }
+        function pathOf(el) {
+            var href = el.getAttribute && el.getAttribute("href");
+            if (!href) return "";
+            try { return new URL(href, location.href).pathname; } catch (e) { return ""; }
+        }
+        function outside(el) {
+            return !el.closest('[role="main"]') && !el.closest('[role="banner"]');
+        }
+        function navControls() {
+            var out = [];
+            var navs = document.querySelectorAll('[role="navigation"]');
+            for (var n = 0; n < navs.length; n++) {
+                var els = navs[n].querySelectorAll(
+                    '[role="tab"], [role="button"], [role="radio"], [role="link"], a, button');
+                for (var i = 0; i < els.length; i++) {
+                    var el = els[i];
+                    if (!outside(el) || el.closest('[role="grid"]') || el.closest('[role="row"]')) continue;
+                    var li = el.closest('[role="listitem"]');
+                    if (li && li.querySelector('a[href*="/t/"]')) continue;   // a channel row
+                    if (out.indexOf(el) === -1) out.push(el);
+                }
+            }
+            return out;
+        }
+        function labelOf(el) {
+            return String(el.getAttribute("aria-label") || el.textContent || "");
+        }
+        function kindOf(L, el) {
+            var label = labelOf(el);
+            return label.length > 30 ? "" : L.kindOf(label);
+        }
+        function isOn(el) {
+            return el.getAttribute("aria-selected") === "true" ||
+                   el.getAttribute("aria-pressed") === "true" ||
+                   el.getAttribute("aria-checked") === "true" ||
+                   el.getAttribute("aria-current") === "page";
+        }
+        var TABS = ["all", "unread", "groups", "communities"];
+
+        window.__plumeSidebarState = function () {
+            var st = { activeTab: "", availableTabs: [], inCommunityFolder: false,
+                       url: String(location.href) };
+            try {
+                var L = window.__plumeInboxNavLabels;
+                if (!L) return st;
+                var els = navControls();
+                for (var i = 0; i < els.length; i++) {
+                    var k = kindOf(L, els[i]);
+                    if (TABS.indexOf(k) === -1) continue;
+                    if (st.availableTabs.indexOf(k) === -1) st.availableTabs.push(k);
+                    if (!st.activeTab && isOn(els[i])) st.activeTab = k;
+                }
+                st.inCommunityFolder = !!folderOfPath(location.pathname) &&
+                    st.availableTabs.indexOf("all") === -1;
+            } catch (e) {}
+            return st;
+        };
+
+        // `target`: "all", "unread", "groups", "communities", "chats" or
+        // "community:<folder>". True when the sidebar shows it or a click to
+        // show it was made; false when there is nothing to click.
+        window.__plumeSwitchSidebar = function (target) {
+            try {
+                var L = window.__plumeInboxNavLabels;
+                if (!L) return false;
+                target = String(target || "");
+                var i, el;
+                if (target.indexOf("community:") === 0) {
+                    var folder = target.slice(10);
+                    if (!folder) return false;
+                    if (folderOfPath(location.pathname) === folder) return true;
+                    // The community itself is a row of the Communities list.
+                    var links = document.querySelectorAll('[role="navigation"] a[href]');
+                    for (i = 0; i < links.length; i++) {
+                        var p = pathOf(links[i]);
+                        if (outside(links[i]) && folderOfPath(p) === folder && p.indexOf("/t/") === -1) {
+                            links[i].click();
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                var els = navControls();
+                if (target !== "chats") {
+                    for (i = 0; i < els.length; i++) {
+                        if (kindOf(L, els[i]) !== target) continue;
+                        if (!isOn(els[i])) els[i].click();
+                        return true;
+                    }
+                    if (target !== "all") return false;
+                }
+                // No inbox tabs: the sidebar is a community's channel list.
+                // Its own way back to the chats, and nothing else — on the
+                // inbox a link to the messages root would open a chat.
+                if (target === "all" && !folderOfPath(location.pathname)) return false;
+                for (i = 0; i < els.length; i++) {
+                    el = els[i];
+                    var label = labelOf(el);
+                    if (label.length <= 30 && L.is(label, "chatsNav")) { el.click(); return true; }
+                }
+                for (i = 0; i < els.length; i++) {
+                    var path = pathOf(els[i]);
+                    if (path === "/messages" || path === "/messages/" ||
+                        (path === "/" && /messenger\.com$/.test(location.hostname))) {
+                        els[i].click();
+                        return true;
+                    }
+                }
+            } catch (e) {}
+            return false;
+        };
+    })();
     """#
 
     /// Conversation keyboard navigation (adapted from Caprine browser.ts,
@@ -181,7 +315,7 @@ extension InjectedScript {
                         // duration or a clock time. Matching on shape, not on
                         // position: some rows end with a suggested reply
                         // ("Trả lời?"), which is not a timestamp.
-                        var stampish = /^(\d{1,2}:\d{2}|\d+\s*(phút|giờ|ngày|tuần|năm|thg|m|h|d|w|y))$/i;
+                        var stampish = /^(\d{1,2}:\d{2}|vừa xong|now|just now|\d+\s*(giây|phút|giờ|ngày|tuần|tháng|năm|thg|s|m|h|d|w|mo|y))$/i;
                         for (var k = rest.length - 1; k >= 0; k--) {
                             var cand = rest[k];
                             if (cand !== preview && cand.length <= 14 && stampish.test(cand)) {
@@ -224,35 +358,20 @@ extension InjectedScript {
             return false;
         };
 
-        // Click one of the tabs above the chat list (All / Unread / Groups),
-        // for the bubble picker's matching tab. On demand only. Looks in the
-        // list's own navigation, never in the open conversation, the top bar
-        // or the rows themselves, and only at exact labels. A tab already
-        // selected is not clicked again. False when no such tab exists, so
-        // native code can say so instead of guessing.
-        window.__plumeInboxFilter = function (kind) {
-            try {
-                var L = window.__plumeInboxFilterLabels;
-                if (!L) return false;
-                var first = plumeListRows()[0];
-                var scope = (first && first.closest('[role="navigation"]')) || document;
-                var els = scope.querySelectorAll(
-                    '[role="tab"], [role="button"], [role="radio"], [role="link"], a, button');
-                for (var i = 0; i < els.length; i++) {
-                    var el = els[i];
-                    if (el.closest('[role="main"]') || el.closest('[role="banner"]') ||
-                        el.closest('[role="grid"]') || el.closest('[role="row"]')) continue;
-                    var label = el.getAttribute("aria-label") || el.textContent || "";
-                    if (label.length > 30 || L.kindOf(label) !== kind) continue;
-                    var on = el.getAttribute("aria-selected") === "true" ||
-                             el.getAttribute("aria-pressed") === "true" ||
-                             el.getAttribute("aria-checked") === "true" ||
-                             el.getAttribute("aria-current") === "page";
-                    if (!on) el.click();
-                    return true;
-                }
-            } catch (e) {}
-            return false;
+        // The list and where it is, in one call: the rows alone cannot say
+        // whether they are the inbox, a tab of it, or a community's channels.
+        window.__plumeConvSnapshot = function (limit) {
+            var st = { activeTab: "", availableTabs: [], inCommunityFolder: false, url: "" };
+            try { if (window.__plumeSidebarState) st = window.__plumeSidebarState(); } catch (e) {}
+            var items = [];
+            try { items = JSON.parse(window.__plumeConvList(limit)); } catch (e) {}
+            return JSON.stringify({
+                items: items,
+                activeTab: st.activeTab || "",
+                availableTabs: st.availableTabs || [],
+                inCommunityFolder: !!st.inCommunityFolder,
+                url: st.url || String(location.href)
+            });
         };
 
         // Unread chats in the list, for the Dock badge on facebook.com, whose
@@ -283,7 +402,8 @@ extension InjectedScript {
                 // Popup windows (calls, etc.) never open the sidebar delete menu;
                 // leave WebKit's native context menu intact there.
                 if (window.opener != null) return;
-                var row = e.target && e.target.closest && e.target.closest('[role="row"]');
+                var row = e.target && e.target.closest &&
+                    e.target.closest('[role="row"], [role="listitem"]');
                 if (!row || plumeListRows().indexOf(row) === -1) return;
                 var link = row.querySelector('a[role="link"][href]');
                 var name = plumeRowName(plumeRowLines(row)[0], link);

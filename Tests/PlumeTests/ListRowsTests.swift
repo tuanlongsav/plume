@@ -50,6 +50,34 @@ final class ListRowsTests: XCTestCase {
         XCTAssertEqual(ids, ["a", "b"])
     }
 
+    // A community's channel list is a [role=list] of listitems, not a grid.
+    func testCommunityChannelListItemsCount() {
+        let ids = listedIDs("""
+        [row("popover", "https://www.facebook.com/messages/t/1/", ['[role="banner"]']),
+         row("ch-a", "https://www.facebook.com/messages/c/555/t/2/", ['[role="navigation"] [role="list"]']),
+         row("ch-b", "https://www.facebook.com/messages/c/555/e2ee/t/3/", ['[role="navigation"] [role="list"]']),
+         row("stray", "https://www.facebook.com/messages/t/4/", [])]
+        """)
+        XCTAssertEqual(ids, ["ch-a", "ch-b"])
+    }
+
+    // A listitem inside a row is the same chat; it is listed once.
+    func testOneRowPerLink() {
+        let ids = listedIDs("""
+        [row("row-a", "https://www.messenger.com/t/2/", [NAV]),
+         row("item-a", "https://www.messenger.com/t/2/", [NAV]),
+         row("row-b", "https://www.messenger.com/t/3/", [NAV]),
+         row("loose-a", "https://www.messenger.com/t/2/", []),
+         row("loose-a2", "https://www.messenger.com/t/2/", [])]
+        """)
+        XCTAssertEqual(ids, ["row-a", "row-b"])
+        let loose = listedIDs("""
+        [row("loose-a", "https://www.messenger.com/t/2/", []),
+         row("loose-a2", "https://www.messenger.com/t/2/", [])]
+        """)
+        XCTAssertEqual(loose, ["loose-a"])
+    }
+
     // Unread has three tells, and a Vietnamese UI shows only the last two.
     func testRowUnreadSignals() {
         let ctx = JSContext()!

@@ -63,10 +63,18 @@ public enum ThreadURL {
         // their community's folder: `c/<folder>/t/<thread>/`. Without this
         // the row was read and then dropped, so the channel showed in the
         // chat list but never in bubble mode.
+        // An end-to-end encrypted channel adds `e2ee/` before `t/`, as the
+        // inbox's own threads do.
         if tail.hasPrefix(communityPrefix) {
             let parts = tail.dropFirst(communityPrefix.count).split(separator: "/")
-            guard parts.count >= 3, parts[1] == "t" else { return nil }
-            return URL(string: "\(origin(for: site, host: host))\(root)\(communityPrefix)\(parts[0])/t/\(parts[2])/")
+            let base = "\(origin(for: site, host: host))\(root)\(communityPrefix)\(parts.first ?? "")/"
+            if parts.count >= 3, parts[1] == "t" {
+                return URL(string: "\(base)t/\(parts[2])/")
+            }
+            if parts.count >= 4, parts[1] == "e2ee", parts[2] == "t" {
+                return URL(string: "\(base)e2ee/t/\(parts[3])/")
+            }
+            return nil
         }
         for namespace in namespaces where tail.hasPrefix(namespace) {
             let rest = tail.dropFirst(namespace.count)
@@ -77,6 +85,25 @@ public enum ThreadURL {
         }
         return nil
     }
+
+    /// The community a URL belongs to: its folder page (`c/<folder>/`) or one
+    /// of its channels (`c/<folder>/t/<id>/`), on either site. Messenger's
+    /// chat list turns into that community's channel list there, so a
+    /// snapshot taken on such a page is not the inbox.
+    public static func communityFolder(from url: URL?) -> String? {
+        guard let url, let site = site(of: url), !Plume.isLinkShim(url) else { return nil }
+        let root = site.messagesRoot
+        guard url.path.hasPrefix(root) else { return nil }
+        let tail = url.path.dropFirst(root.count)
+        guard tail.hasPrefix(communityPrefix),
+              let folder = tail.dropFirst(communityPrefix.count).split(separator: "/").first,
+              !folder.isEmpty
+        else { return nil }
+        return String(folder)
+    }
+
+    /// True for a community's folder page or one of its channels.
+    public static func isCommunity(_ url: URL?) -> Bool { communityFolder(from: url) != nil }
 
     /// The conversation id alone — the same thread can be listed under `/t/`
     /// in one place and `/e2ee/t/` in another, and on either site, so compare

@@ -8,8 +8,12 @@ cập nhật — viết cho người dùng, bằng tiếng Việt.
 
 - Sửa lỗi rời chế độ bong bóng về cửa sổ chính thì cửa sổ trắng trơn, không
   hiện danh sách hội thoại; trang tự tải lại nếu bộ hiển thị web bị macOS dừng.
-- Danh sách hội thoại ở chế độ bong bóng có thêm các mục Tất cả, Chưa đọc và
-  Nhóm, lấy đủ các đoạn chat nhóm từ mục Nhóm của Messenger.
+- Chế độ bong bóng gộp chat cá nhân, chat nhóm và các kênh của nhóm cộng
+  đồng vào một dải bong bóng và một danh sách duy nhất, xếp theo tin mới nhất.
+  Mở một kênh cộng đồng (hoặc vào bong bóng khi đang ở mục Nhóm, Cộng đồng)
+  không còn làm mất bong bóng chat cá nhân, và ngược lại; bấm bong bóng nào
+  cũng mở đúng đoạn chat mà không tải lại trang. Bỏ các mục Tất cả, Chưa đọc,
+  Nhóm phía trên danh sách; dùng ô tìm kiếm để lọc.
 - Chat cộng đồng (các kênh trong nhóm) nay hiện cả trong chế độ bong bóng,
   không chỉ ở danh sách của cửa sổ chính.
 - Menu chuột phải trên bong bóng và trong cửa sổ chat nổi nay hiện ngay trên

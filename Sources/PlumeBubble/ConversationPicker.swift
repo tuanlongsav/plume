@@ -157,20 +157,14 @@ final class ConversationListView: NSView {
     var onDelete: ((BubbleConversation) -> Void)?
     /// Footer action: ask the controller for an older page of the inbox.
     var onLoadMore: (() -> Void)?
-    /// A tab was picked; the controller switches Messenger's own list to it.
-    var onFilterChange: ((InboxFilter) -> Void)?
-    private(set) var filter: InboxFilter = .all
+    // One flat list: personal chats, group chats and community channels,
+    // newest first. The All / Unread / Groups tabs that used to sit above it
+    // split bubble mode in two; the search field narrows the list instead.
     private let stack = NSStackView()
     private let search = NSSearchField()
-    private let tabs = NSSegmentedControl(
-        labels: [L.t("Tất cả", "All"), L.t("Chưa đọc", "Unread"), L.t("Nhóm", "Groups")],
-        trackingMode: .selectOne, target: nil, action: nil)
     private let emptyLabel = NSTextField(wrappingLabelWithString: "")
-    /// The page has no tab for the current filter. Unread then narrows the
-    /// snapshot here instead; Groups has nothing to narrow by and says so.
-    private var filterUnavailable = false
-    /// False between a tab change and its first snapshot, so the empty note
-    /// does not flash over a list that is still on its way.
+    /// False until the first snapshot, so the empty note does not flash over
+    /// a list that is still on its way.
     private var loaded = false
     private weak var scroll: NSScrollView?
     private var all: [BubbleConversation] = []
@@ -205,15 +199,6 @@ final class ConversationListView: NSView {
         search.sendsSearchStringImmediately = true
         search.translatesAutoresizingMaskIntoConstraints = false
         addSubview(search)
-
-        tabs.segmentStyle = .capsule
-        tabs.segmentDistribution = .fillEqually
-        tabs.controlSize = .regular
-        tabs.selectedSegment = 0
-        tabs.target = self
-        tabs.action = #selector(tabChanged)
-        tabs.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(tabs)
 
         emptyLabel.font = .systemFont(ofSize: 13)
         emptyLabel.textColor = .secondaryLabelColor
@@ -276,10 +261,7 @@ final class ConversationListView: NSView {
                 search.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
                 search.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
                 search.heightAnchor.constraint(equalToConstant: 32),
-                tabs.topAnchor.constraint(equalTo: search.bottomAnchor, constant: 10),
-                tabs.leadingAnchor.constraint(equalTo: search.leadingAnchor),
-                tabs.trailingAnchor.constraint(equalTo: search.trailingAnchor),
-                scroll.topAnchor.constraint(equalTo: tabs.bottomAnchor, constant: 8),
+                scroll.topAnchor.constraint(equalTo: search.bottomAnchor, constant: 10),
                 emptyLabel.topAnchor.constraint(equalTo: scroll.topAnchor, constant: 28),
                 emptyLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 24),
                 emptyLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -24),
@@ -330,32 +312,6 @@ final class ConversationListView: NSView {
 
     @objc private func filterChanged() { render(preserveScroll: true) }
 
-    @objc private func tabChanged() {
-        let picked = InboxFilter.allCases[max(0, min(tabs.selectedSegment, InboxFilter.allCases.count - 1))]
-        guard picked != filter else { return }
-        selectFilter(picked)
-        onFilterChange?(picked)
-    }
-
-    /// Show `filter` as the current tab without asking the controller to
-    /// switch; the old tab's rows go until the new snapshot arrives.
-    func selectFilter(_ filter: InboxFilter) {
-        self.filter = filter
-        tabs.selectedSegment = InboxFilter.allCases.firstIndex(of: filter) ?? 0
-        filterUnavailable = false
-        loaded = false
-        all = []
-        canLoadMore = false
-        render(preserveScroll: false)
-    }
-
-    /// Whether Messenger had a tab for the current filter.
-    func setFilterAvailable(_ available: Bool) {
-        guard filterUnavailable == available else { return }
-        filterUnavailable = !available
-        render(preserveScroll: true)
-    }
-
     @objc private func loadMoreTapped() {
         guard canLoadMore, !loadMoreBusy else { return }
         onLoadMore?()
@@ -374,17 +330,9 @@ final class ConversationListView: NSView {
         let savedY = scroll?.contentView.bounds.origin.y ?? 0
         let q = search.stringValue.trimmingCharacters(in: .whitespaces).lowercased()
         let filtering = !q.isEmpty
-        var base = all
-        if filterUnavailable {
-            switch filter {
-            case .all: break
-            case .unread: base = all.filter(\.unread)
-            case .groups: base = []
-            }
-        }
-        let shown = filtering ? base.filter {
+        let shown = filtering ? all.filter {
             $0.name.lowercased().contains(q) || $0.preview.lowercased().contains(q)
-        } : base
+        } : all
         updateEmptyNote(isEmpty: shown.isEmpty, searching: filtering)
 
         clearRowHighlights()
@@ -410,7 +358,7 @@ final class ConversationListView: NSView {
             row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
         // Footer only on the unfiltered inbox — search already narrows `all`.
-        if canLoadMore, !filtering, !(filterUnavailable && filter != .all) {
+        if canLoadMore, !filtering {
             refreshLoadMoreTitle()
             stack.addArrangedSubview(loadMoreWrap)
             loadMoreWrap.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
@@ -433,18 +381,9 @@ final class ConversationListView: NSView {
 
     private func updateEmptyNote(isEmpty: Bool, searching: Bool) {
         guard loaded, isEmpty else { emptyLabel.isHidden = true; return }
-        if filterUnavailable, filter == .groups {
-            emptyLabel.stringValue = L.t("Không tìm thấy mục Nhóm của Messenger.",
-                                         "Couldn't find Messenger's Groups tab.")
-        } else if searching {
-            emptyLabel.stringValue = L.t("Không có đoạn chat nào khớp.", "No matching chats.")
-        } else {
-            switch filter {
-            case .all: emptyLabel.stringValue = L.t("Chưa có đoạn chat nào.", "No chats yet.")
-            case .unread: emptyLabel.stringValue = L.t("Không có đoạn chat chưa đọc.", "No unread chats.")
-            case .groups: emptyLabel.stringValue = L.t("Không có đoạn chat nhóm nào.", "No group chats.")
-            }
-        }
+        emptyLabel.stringValue = searching
+            ? L.t("Không có đoạn chat nào khớp.", "No matching chats.")
+            : L.t("Chưa có đoạn chat nào.", "No chats yet.")
         emptyLabel.isHidden = false
     }
 

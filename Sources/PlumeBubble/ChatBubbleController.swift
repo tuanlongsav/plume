@@ -41,6 +41,9 @@ public final class ChatBubbleController: NSObject, OverlayHost {
     }
 
     private let pageBridge: BubblePageBridge
+    /// Every list the sidebar can show, merged; the chain and the picker both
+    /// read from it.
+    private let feed: BubbleConversationFeed
     private let screens = ScreenResolver()
     private let physics: BubbleChainPhysics
     private let cardCoordinator: BubbleCardCoordinator
@@ -62,7 +65,9 @@ public final class ChatBubbleController: NSObject, OverlayHost {
         self.pageBridge = bridge
         self.onExitBubbleMode = onExit
         self.physics = BubbleChainPhysics(screens: screens)
-        self.cardCoordinator = BubbleCardCoordinator(pageBridge: bridge, physics: physics, screens: screens)
+        self.feed = BubbleConversationFeed(bridge: bridge)
+        self.cardCoordinator = BubbleCardCoordinator(pageBridge: bridge, feed: feed,
+                                                     physics: physics, screens: screens)
         self.monitor = BubbleOverlayMonitor(screens: screens)
         super.init()
         wireCollaborators()
@@ -83,6 +88,8 @@ public final class ChatBubbleController: NSObject, OverlayHost {
     // MARK: Collaborator wiring
 
     private func wireCollaborators() {
+        feed.onChange = { [weak self] in self?.applyFeed() }
+
         physics.cardFrame = { [weak self] in self?.cardCoordinator.card.frame ?? .zero }
         physics.isCardVisible = { [weak self] in self?.cardCoordinator.card.isVisible ?? false }
         physics.onBeforeUndockForDrag = { [weak self] in self?.cardCoordinator.cancelPendingCollapse() }
@@ -190,6 +197,12 @@ public final class ChatBubbleController: NSObject, OverlayHost {
             self, selector: #selector(activeSpaceChanged),
             name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         wake()
+
+        // Whatever list the page was on when bubble mode started (a community's
+        // channels, the Groups tab), read the others too, so personal chats and
+        // group chats share the one chain from the start.
+        feed.seed(conversations, pageURL: pageBridge.webView.url)
+        feed.scan(limit: chainReadLimit, includeGroups: true)
     }
 
     /// Add one head. `centre` is where it starts; the loop takes it from there.
@@ -319,6 +332,9 @@ public final class ChatBubbleController: NSObject, OverlayHost {
         NotificationCenter.default.removeObserver(self)
         unreadWork?.cancel(); unreadWork = nil
         overlayPromoteLadder.cancel()
+        feed.onChange = {}
+        feed.cancelScan()
+        feed.restoreInboxTab()
         physics.docked = false
         teardownLoop()
         cardCoordinator.dismiss()
@@ -343,24 +359,34 @@ public final class ChatBubbleController: NSObject, OverlayHost {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
     }
 
-    /// Refresh per-contact unread dots and reorder the chain to match
-    /// Messenger's newest-first inbox snapshot.
+    /// Rows read per list for the chain: enough to fill it, with slack for
+    /// pinned heads and the ones the limit will push out.
+    private var chainReadLimit: Int { max(Preferences.bubbleLimit * 3, 12) }
+
+    /// Refresh per-contact unread dots and reorder the chain. While the card
+    /// shows a thread only the list on screen is read (switching tabs there
+    /// would be seen); otherwise, now and then, every list is.
     private func refreshUnreadFlags() {
-        pageBridge.fetchConversations(limit: max(Preferences.bubbleLimit * 3, 12)) { [weak self] convos in
-            // A filtered list (the picker's Groups or Unread tab) is not the
-            // inbox; rebuilding the chain from it would swap the bubbles out.
-            guard let self, !self.cardCoordinator.isInboxFiltered else { return }
-            let inboxHidden = self.cardCoordinator.isExpanded && !self.cardCoordinator.showingPicker
-            guard BubbleChainSync.shouldApplySnapshot(
-                count: convos.count, contactHeads: self.physics.store.contactCount, inboxHidden: inboxHidden)
-            else { return }
-            let unread = Set(convos.filter(\.unread).map(\.id))
-            for head in self.physics.store.heads {
-                guard let chip = self.physics.chip(of: head.panel), let convo = chip.conversation else { continue }
-                chip.setBadge(unread.contains(convo.id) ? "" : nil)
-            }
-            self.syncChainToRecents(convos)
+        let threadShowing = cardCoordinator.isExpanded && !cardCoordinator.showingPicker
+        feed.refresh(limit: chainReadLimit, allowTabSwitch: !threadShowing)
+    }
+
+    /// The merged lists, newest first, onto the chain: unread dots, then order.
+    private func applyFeed() {
+        let convos = feed.merged()
+        // Opening a thread hides the list; the store keeps what it had, so a
+        // short read cannot get this far, but an empty store must not empty
+        // the chain either.
+        let inboxHidden = cardCoordinator.isExpanded && !cardCoordinator.showingPicker
+        guard BubbleChainSync.shouldApplySnapshot(
+            count: convos.count, contactHeads: physics.store.contactCount, inboxHidden: inboxHidden)
+        else { return }
+        let unread = Set(convos.filter(\.unread).map(\.id))
+        for head in physics.store.heads {
+            guard let chip = physics.chip(of: head.panel), let convo = chip.conversation else { continue }
+            chip.setBadge(unread.contains(convo.id) ? "" : nil)
         }
+        syncChainToRecents(convos)
     }
 
     /// Match the contact chain to Messenger's newest-first list, keeping

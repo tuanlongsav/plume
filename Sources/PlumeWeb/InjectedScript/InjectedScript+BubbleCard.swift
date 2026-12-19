@@ -6,7 +6,8 @@ extension InjectedScript {
     /// only run at document start, so a Messenger session that was already
     /// open would otherwise keep older helpers. One copy, so the two cannot
     /// drift apart.
-    public static let threadHelpersJS = InjectedScript.listRowsJS + #"""
+    public static let threadHelpersJS = InjectedScript.listRowsJS + InjectedScript.inboxNavMatchJS
+        + InjectedScript.sidebarNavJS + #"""
     // --- Open a thread without reloading (chat bubble card) --------
     // The card keeps one long-lived web view, so switching bubbles must not
     // reload messenger.com — that rebuilds the entire SPA, and the empty
@@ -47,22 +48,60 @@ extension InjectedScript {
     // the inbox since the previous open, and Messenger's virtualised list can
     // drop rows it cannot lay out, so the row to click may be gone. Unhide
     // the inbox (the rules are scoped to this class) and retry a few times
-    // while it remounts — a bounded ladder that ends by itself, never a
-    // standing loop. Native code re-applies the class once this settles.
-    window.__plumeOpenThreadRetry = function (href, force) {
+    // while it remounts. Bubble mode also lists chats from other lists than
+    // the one the sidebar shows (a community's channels, the Groups tab), so
+    // if the row is still missing, show those lists one by one, starting with
+    // `preferredSource` (where native code last read it), and look again.
+    // Every step is bounded and ends by itself, never a standing loop; a
+    // newer call cancels this one; and nothing here ever loads a URL — a
+    // reload would empty the inbox. Native code re-applies the class once
+    // this settles.
+    window.__plumeOpenThreadRetry = function (href, force, preferredSource) {
         var seq = (window.__plumeOpenThreadSeq = (window.__plumeOpenThreadSeq || 0) + 1);
         if (window.__plumeOpenThread(href, force)) return Promise.resolve(true);
-        var root = document.documentElement;
-        if (!root.classList.contains("plume-card-thread")) return Promise.resolve(false);
-        root.classList.remove("plume-card-thread");
-        return new Promise(function (resolve) {
-            var tries = 0;
+        function live() { return seq === window.__plumeOpenThreadSeq; }
+        function sources() {
+            var out = [];
+            function add(s) { if (s && out.indexOf(s) === -1) out.push(String(s)); }
+            add(preferredSource);
+            var m = /\/c\/([^\/?#]+)\//.exec(String(href || ""));
+            if (m) { add("communities"); add("groups"); add("community:" + m[1]); add("all"); }
+            else { add("all"); add("groups"); }
+            return out;
+        }
+        // Up to `tries` more looks, `delay` ms apart; done(null) = cancelled.
+        function poll(tries, delay, done) {
+            var n = 0;
             (function again() {
-                if (seq !== window.__plumeOpenThreadSeq) return resolve(false);
-                if (window.__plumeOpenThread(href, force)) return resolve(true);
-                if (++tries >= 8) return resolve(false);
-                setTimeout(again, 80);
+                if (!live()) return done(null);
+                if (window.__plumeOpenThread(href, force)) return done(true);
+                if (++n > tries) return done(false);
+                setTimeout(again, delay);
             })();
+        }
+        return new Promise(function (resolve) {
+            var list = sources(), k = 0;
+            function settle(r) {
+                if (r === null) return resolve(false);
+                if (r) return resolve(true);
+                nextSource();
+            }
+            function nextSource() {
+                if (!live() || k >= list.length) return resolve(false);
+                var switched = false;
+                try {
+                    switched = !!(window.__plumeSwitchSidebar && window.__plumeSwitchSidebar(list[k++]));
+                } catch (e) {}
+                if (!switched) return nextSource();
+                setTimeout(function () { poll(5, 90, settle); }, 90);
+            }
+            var root = document.documentElement;
+            if (root.classList.contains("plume-card-thread")) {
+                root.classList.remove("plume-card-thread");
+                setTimeout(function () { poll(3, 80, settle); }, 80);
+            } else {
+                nextSource();
+            }
         });
     };
 

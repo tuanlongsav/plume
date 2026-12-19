@@ -25,22 +25,30 @@ public enum InjectedScript {
     /// the open conversation (`[role=main]`) and outside Facebook's top bar
     /// (`[role=banner]`), whose Messenger popover is a list of chats too. Rows
     /// in the navigation's grid come first: that is the list itself on both
-    /// messenger.com and facebook.com/messages. Spliced into each script that
-    /// needs it, like `normJS`; function declarations, so they are hoisted.
+    /// messenger.com and facebook.com/messages. A community's channel list is
+    /// built from `[role=listitem]`s in a `[role=list]` instead, so those count
+    /// too; one row per link, since a listitem can sit inside a row. Spliced
+    /// into each script that needs it, like `normJS`; function declarations,
+    /// so they are hoisted.
     public static let listRowsJS = #"""
     function plumeRowLines(el) {
         return (el.innerText || el.textContent || "").split("\n")
             .map(function (x) { return x.trim(); }).filter(Boolean);
     }
     function plumeListRows() {
-        var all = document.querySelectorAll('[role="row"]');
-        var inList = [], other = [];
+        var all = document.querySelectorAll('[role="row"], [role="navigation"] [role="listitem"]');
+        var inList = [], other = [], seenIn = {}, seenOther = {};
         for (var i = 0; i < all.length; i++) {
             var r = all[i];
             if (r.closest('[role="main"]') || r.closest('[role="banner"]')) continue;
             var link = r.querySelector('a[role="link"][href]');
             if (!link || link.href.indexOf('/t/') === -1) continue;
-            (r.closest('[role="navigation"] [role="grid"]') ? inList : other).push(r);
+            var listed = r.closest('[role="navigation"] [role="grid"]') ||
+                         r.closest('[role="navigation"] [role="list"]');
+            var seen = listed ? seenIn : seenOther;
+            if (seen["#" + link.href]) continue;
+            seen["#" + link.href] = true;
+            (listed ? inList : other).push(r);
         }
         return inList.length ? inList : other;
     }
@@ -82,7 +90,7 @@ public enum InjectedScript {
     """#
 
     /// Full document-start user script assembled from all domain modules.
-    public static let source = newMessageMatchJS + inboxFilterMatchJS + notifyTagsJS + #"""
+    public static let source = newMessageMatchJS + notifyTagsJS + #"""
     (function () {
         "use strict";
         if (window.__plumeInstalled) return;
