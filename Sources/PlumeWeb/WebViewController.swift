@@ -409,6 +409,16 @@ extension WebViewController: WKNavigationDelegate {
         ready?()
     }
 
+    /// The page's WebContent process died (memory pressure is likeliest while
+    /// the web view sits detached in bubble mode). WebKit then shows nothing
+    /// and never recovers on its own, so the window stayed white. The page is
+    /// already gone, so there is no inbox left to lose by reloading.
+    public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        cancelPendingRetry()
+        setLoading(true, dimmed: false)
+        if webView.url == nil { load() } else { webView.reload() }
+    }
+
     /// Remember which site the account lives on, and take a login that lands
     /// on the Facebook feed on to the chat list. Full loads only: Facebook's
     /// own Home link routes in-page, never reaches didFinish, and is respected.

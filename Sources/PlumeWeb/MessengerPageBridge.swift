@@ -97,6 +97,17 @@ public final class MessengerPageBridge {
         }
     }
 
+    /// Click Messenger's own tab above the chat list. `false` when the page
+    /// has no such tab (or no helper yet), so the caller can say so.
+    public func setInboxFilter(_ filter: InboxFilter, completion: @escaping (Bool) -> Void) {
+        guard let webView, let kind = InjectedScript.stringLiteral(filter.rawValue) else {
+            completion(false); return
+        }
+        webView.evaluateJavaScript("!!(window.__plumeInboxFilter && window.__plumeInboxFilter(\(kind)))") { result, _ in
+            completion((result as? Bool) == true)
+        }
+    }
+
     public func expandConversationList(completion: @escaping () -> Void) {
         guard let webView else { completion(); return }
         webView.evaluateJavaScript("window.__plumeExpandConvList && window.__plumeExpandConvList()") { _, _ in

@@ -8,6 +8,7 @@ public protocol BubblePageBridge: AnyObject {
     var webView: WKWebView { get }
     func fetchConversations(limit: Int, completion: @escaping ([BubbleConversation]) -> Void)
     func expandConversationList(completion: @escaping () -> Void)
+    func setInboxFilter(_ filter: InboxFilter, completion: @escaping (Bool) -> Void)
     func deleteConversation(_ conversation: BubbleConversation, completion: @escaping (Bool) -> Void)
     func setCardThreadMode(active: Bool)
     func injectThreadHelpers(completion: @escaping () -> Void)

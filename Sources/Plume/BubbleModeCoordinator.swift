@@ -26,6 +26,11 @@ final class MainBubblePageBridge: BubblePageBridge {
         controller.pageBridge.expandConversationList(completion: completion)
     }
 
+    func setInboxFilter(_ filter: InboxFilter, completion: @escaping (Bool) -> Void) {
+        guard let controller else { completion(false); return }
+        controller.pageBridge.setInboxFilter(filter, completion: completion)
+    }
+
     func deleteConversation(_ conversation: BubbleConversation, completion: @escaping (Bool) -> Void) {
         guard let controller else { completion(false); return }
         controller.confirmAndDeleteConversation(

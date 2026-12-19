@@ -4,6 +4,13 @@ Mỗi bản phát hành có một mục `## X.Y — YYYY-MM-DD`. `Scripts/releas
 lấy phần dưới tiêu đề đó làm release notes, và app hiện nó trong hộp thoại
 cập nhật — viết cho người dùng, bằng tiếng Việt.
 
+## Chưa phát hành
+
+- Sửa lỗi rời chế độ bong bóng về cửa sổ chính thì cửa sổ trắng trơn, không
+  hiện danh sách hội thoại; trang tự tải lại nếu bộ hiển thị web bị macOS dừng.
+- Danh sách hội thoại ở chế độ bong bóng có thêm các mục Tất cả, Chưa đọc và
+  Nhóm, lấy đủ các đoạn chat nhóm từ mục Nhóm của Messenger.
+
 ## 1.5 — 2026-12-17
 
 - Sửa triệt để lỗi cửa sổ chat bong bóng thỉnh thoảng không hiện hoặc tự đóng

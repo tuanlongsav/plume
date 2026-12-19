@@ -21,6 +21,30 @@ extension InjectedScript {
     })(typeof window !== "undefined" ? window : this);
     """#
 
+    /// Recognising the tabs above Messenger's chat list ("All", "Unread",
+    /// "Groups"). No DOM in here, so the tests run it in a bare JSContext.
+    /// Exact, accent-folded labels only: "Nhóm" must never match a chat named
+    /// "Nhóm bạn thân", and "Communities" is not a tab the picker offers.
+    public static let inboxFilterMatchJS = #"""
+    (function (g) {
+        \#(InjectedScript.normJS)
+        var LABELS = {
+            all: ["all", "tat ca"],
+            unread: ["unread", "chua doc"],
+            groups: ["groups", "nhom"]
+        };
+        g.__plumeInboxFilterLabels = {
+            kindOf: function (label) {
+                var n = norm(label);
+                for (var k in LABELS) {
+                    if (LABELS.hasOwnProperty(k) && LABELS[k].indexOf(n) !== -1) return k;
+                }
+                return "";
+            }
+        };
+    })(typeof window !== "undefined" ? window : this);
+    """#
+
     /// Conversation keyboard navigation (adapted from Caprine browser.ts,
     /// MIT © Sindre Sorhus). Role-based selectors avoid Meta's hashed class
     /// churn; conversation-list rows live OUTSIDE the open thread ([role=main]).
@@ -195,6 +219,37 @@ extension InjectedScript {
                     var step = Math.max(el.clientHeight * 0.95, 560);
                     el.scrollTop = Math.min(el.scrollTop + step, el.scrollHeight);
                     return el.scrollTop > before + 1;
+                }
+            } catch (e) {}
+            return false;
+        };
+
+        // Click one of the tabs above the chat list (All / Unread / Groups),
+        // for the bubble picker's matching tab. On demand only. Looks in the
+        // list's own navigation, never in the open conversation, the top bar
+        // or the rows themselves, and only at exact labels. A tab already
+        // selected is not clicked again. False when no such tab exists, so
+        // native code can say so instead of guessing.
+        window.__plumeInboxFilter = function (kind) {
+            try {
+                var L = window.__plumeInboxFilterLabels;
+                if (!L) return false;
+                var first = plumeListRows()[0];
+                var scope = (first && first.closest('[role="navigation"]')) || document;
+                var els = scope.querySelectorAll(
+                    '[role="tab"], [role="button"], [role="radio"], [role="link"], a, button');
+                for (var i = 0; i < els.length; i++) {
+                    var el = els[i];
+                    if (el.closest('[role="main"]') || el.closest('[role="banner"]') ||
+                        el.closest('[role="grid"]') || el.closest('[role="row"]')) continue;
+                    var label = el.getAttribute("aria-label") || el.textContent || "";
+                    if (label.length > 30 || L.kindOf(label) !== kind) continue;
+                    var on = el.getAttribute("aria-selected") === "true" ||
+                             el.getAttribute("aria-pressed") === "true" ||
+                             el.getAttribute("aria-checked") === "true" ||
+                             el.getAttribute("aria-current") === "page";
+                    if (!on) el.click();
+                    return true;
                 }
             } catch (e) {}
             return false;

@@ -104,6 +104,15 @@ public enum BubbleCardLayout {
 /// fullscreen edge cases (off-Space toggle, forced Space re-attachment and
 /// transient `resignKey` bounces right after open) are unit-tested cleanly.
 public enum BubbleCardVisibility {
+    /// The card may only take the shared web view out of its own content
+    /// view. Once bubble mode ends the main window owns it again, and a late
+    /// teardown detaching it from there left that window blank.
+    public static func cardOwnsWebView(webViewSuperview: AnyObject?,
+                                       cardContent: AnyObject?) -> Bool {
+        guard let webViewSuperview, let cardContent else { return false }
+        return webViewSuperview === cardContent
+    }
+
     /// Grace period after opening during which a fullscreen app or Space
     /// transition may bounce `windowDidResignKey` even though the user did not
     /// click away.

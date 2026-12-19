@@ -344,7 +344,9 @@ public final class ChatBubbleController: NSObject, OverlayHost {
     /// Messenger's newest-first inbox snapshot.
     private func refreshUnreadFlags() {
         pageBridge.fetchConversations(limit: max(Preferences.bubbleLimit * 3, 12)) { [weak self] convos in
-            guard let self else { return }
+            // A filtered list (the picker's Groups or Unread tab) is not the
+            // inbox; rebuilding the chain from it would swap the bubbles out.
+            guard let self, !self.cardCoordinator.isInboxFiltered else { return }
             let inboxHidden = self.cardCoordinator.isExpanded && !self.cardCoordinator.showingPicker
             guard BubbleChainSync.shouldApplySnapshot(
                 count: convos.count, contactHeads: self.physics.store.contactCount, inboxHidden: inboxHidden)

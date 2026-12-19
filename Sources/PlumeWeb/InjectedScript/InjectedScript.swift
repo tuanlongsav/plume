@@ -82,7 +82,7 @@ public enum InjectedScript {
     """#
 
     /// Full document-start user script assembled from all domain modules.
-    public static let source = newMessageMatchJS + notifyTagsJS + #"""
+    public static let source = newMessageMatchJS + inboxFilterMatchJS + notifyTagsJS + #"""
     (function () {
         "use strict";
         if (window.__plumeInstalled) return;

@@ -79,3 +79,10 @@ public struct BubbleConversation: Equatable {
         time = raw.time
     }
 }
+
+/// The tabs above the bubble picker's list. Each one is Messenger's own inbox
+/// filter, clicked in the page, so a tab lists every matching chat and not
+/// just the ones already loaded into the snapshot.
+public enum InboxFilter: String, CaseIterable {
+    case all, unread, groups
+}

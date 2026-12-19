@@ -34,6 +34,23 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
 
     private let fixupLadder = DelayedLadder()
     private let scrollLadder = DelayedLadder()
+    /// Re-reads the list after a tab change, while React mounts the rows.
+    private let filterLadder = DelayedLadder()
+    private static let filterDelays: [TimeInterval] = [0.35, 1.2]
+    /// Generous on purpose: a slow re-render of a long list must not hand the
+    /// chain sync the last tab's rows.
+    private static let filterSettle: TimeInterval = 1.5
+
+    /// The tab Messenger's own chat list was last switched to from the picker.
+    private(set) var pageFilter: InboxFilter = .all
+    /// Just after switching back to All the list may still hold the filtered
+    /// rows for a moment.
+    private var filterSettleUntil: CFTimeInterval = 0
+    /// While the page lists only one tab's chats, a snapshot is not the
+    /// inbox: the chain sync must not rebuild the bubbles from it.
+    var isInboxFiltered: Bool {
+        pageFilter != .all || CACurrentMediaTime() < filterSettleUntil
+    }
     private static let fixupDelays: [TimeInterval] = [0, 0.15, 0.4, 0.9, 1.6, 2.6, 4.0]
     private static let scrollDelays: [TimeInterval] = [0.05, 0.2, 0.45, 0.9, 1.6, 2.8]
 
@@ -104,11 +121,30 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
             webView.removeObserver(self, forKeyPath: "URL")
             observingURL = false
         }
-        webView.removeFromSuperview()
+        detachWebViewFromCard()
+    }
+
+    /// Take the shared web view out of the card — and only out of the card.
+    /// Leaving bubble mode hands it back to the main window first; this
+    /// controller is often freed later (a menu or the autorelease pool still
+    /// holds it), and an unconditional `removeFromSuperview` in `deinit` then
+    /// pulled it out of the main window, which came back blank.
+    private func detachWebViewFromCard() {
+        if BubbleCardVisibility.cardOwnsWebView(webViewSuperview: webView.superview,
+                                                cardContent: card.contentView) {
+            webView.removeFromSuperview()
+        }
     }
 
     func dismiss() {
         transitionGeneration &+= 1
+        // Hand the page back as the main window expects it: the card's
+        // stylesheet hides the inbox and the top bar, and a filter tab picked
+        // in the list would leave the main window showing only groups.
+        isExpanded = false
+        showingPicker = false
+        pushCardClip()
+        restorePageFilter()
         releaseWebView()
         theater.stopPolling()
         tether.hide()
@@ -304,6 +340,7 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
     func collapse() {
         guard isExpanded else { return }
         cancelPendingCollapse()
+        restorePageFilter()
         theater.stopPolling()
         if theater.isActive { theater.exit(restore: true) }
         isExpanded = false
@@ -355,7 +392,7 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
             // Detach: this is what lets WebKit stop rendering the card. The web
             // view itself stays alive, so messages keep arriving and reopening
             // is instant.
-            self.webView.removeFromSuperview()
+            self.detachWebViewFromCard()
             self.listView.removeFromSuperview()
             self.showingPicker = false
             self.card.contentView?.layer?.removeAnimation(forKey: "plume.fold")
@@ -444,6 +481,9 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
 
     /// After a thread switch: re-hide the inbox, then let Messenger settle.
     private func settleCard() {
+        // The row was clicked in the filtered list (an older group is only
+        // there); now the main list can go back to All.
+        restorePageFilter()
         pushCardClip()
         scheduleCardFixups()
         scheduleScrollToLatest()
@@ -486,6 +526,7 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
             self.showThread(convo.url)
         }
         listView.onLoadMore = { [weak self] in self?.loadMorePicker() }
+        listView.onFilterChange = { [weak self] filter in self?.applyPickerFilter(filter) }
         listView.onDelete = { [weak self] convo in
             self?.pageBridge.deleteConversation(convo) { [weak self] deleted in
                 guard let self, deleted else { return }
@@ -496,19 +537,77 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
             }
         }
         installContent(listView)
+        // Every open starts on All, like Messenger's own list.
+        let wasFiltered = pageFilter != .all
+        restorePageFilter()
+        listView.selectFilter(.all)
+        resetPickerPaging()
+        refreshPicker(preserveScroll: false, expandFirst: false)
+        if wasFiltered {
+            filterLadder.schedule(delays: Self.filterDelays) { [weak self] _ in
+                self?.refreshPicker(preserveScroll: true, expandFirst: false)
+            }
+        }
+    }
+
+    private func resetPickerPaging() {
         pickerLimit = max(Preferences.bubbleLimit * 3, Self.pickerPage)
         lastPickerCount = 0
         pickerStalls = 0
-        refreshPicker(preserveScroll: false, expandFirst: false)
+    }
+
+    /// Switch Messenger's own chat list to the picked tab, then read it.
+    /// A tab the page does not have leaves the page on All: the list view
+    /// narrows Unread itself and says that Groups could not be found.
+    private func applyPickerFilter(_ filter: InboxFilter) {
+        filterLadder.cancel()
+        resetPickerPaging()
+        if filter == .all {
+            // Back to All goes through the same settle window as every other
+            // restore, so a snapshot still showing the last tab's rows is
+            // never taken for the inbox.
+            restorePageFilter()
+            listView.setFilterAvailable(true)
+            filterLadder.schedule(delays: Self.filterDelays) { [weak self] _ in
+                self?.refreshPicker(preserveScroll: true, expandFirst: false)
+            }
+            return
+        }
+        pageFilter = filter
+        pageBridge.setInboxFilter(filter) { [weak self] found in
+            guard let self, self.showingPicker, self.listView.filter == filter else { return }
+            if !found { self.restorePageFilter() }
+            self.listView.setFilterAvailable(found)
+            self.filterLadder.schedule(delays: Self.filterDelays) { [weak self] _ in
+                self?.refreshPicker(preserveScroll: true, expandFirst: false)
+            }
+        }
+    }
+
+    /// Put Messenger's list back on All. Idempotent; the main window, the
+    /// chain sync and the Dock badge all expect the whole inbox.
+    func restorePageFilter() {
+        filterLadder.cancel()
+        guard pageFilter != .all else { return }
+        pageFilter = .all
+        filterSettleUntil = CACurrentMediaTime() + Self.filterSettle
+        pageBridge.setInboxFilter(.all) { _ in }
+        // The chain skipped its snapshots while filtered; catch up once the
+        // whole list is back.
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.filterSettle + 0.1) { [weak self] in
+            self?.onRefreshUnreadFlags()
+        }
     }
 
     private func refreshPicker(preserveScroll: Bool, expandFirst: Bool) {
         listView.setLoadMoreBusy(true)
+        let tab = listView.filter
         let finish: () -> Void = { [weak self] in
             guard let self else { return }
             let want = self.pickerLimit
             self.pageBridge.fetchConversations(limit: want) { [weak self] convos in
-                guard let self else { return }
+                // A snapshot of the tab the user has since left is not this list.
+                guard let self, self.listView.filter == tab else { return }
                 let grew = convos.count > self.lastPickerCount
                 if grew { self.pickerStalls = 0 }
                 else if expandFirst { self.pickerStalls += 1 }
