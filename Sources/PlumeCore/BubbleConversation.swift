@@ -107,15 +107,18 @@ public struct ConversationSnapshot: Equatable {
     public let activeTab: String
     public let availableTabs: [String]
     public let inCommunityFolder: Bool
+    /// Communities the sidebar lists by folder (`c/<folder>/`), at most a few.
+    public let communityFolders: [String]
     public let pageURL: URL?
 
     public init(items: [BubbleConversation], activeTab: String = "",
                 availableTabs: [String] = [], inCommunityFolder: Bool = false,
-                pageURL: URL? = nil) {
+                communityFolders: [String] = [], pageURL: URL? = nil) {
         self.items = items
         self.activeTab = activeTab
         self.availableTabs = availableTabs
         self.inCommunityFolder = inCommunityFolder
+        self.communityFolders = communityFolders
         self.pageURL = pageURL
     }
 
@@ -126,6 +129,7 @@ public struct ConversationSnapshot: Equatable {
         public let activeTab: String
         public let availableTabs: [String]
         public let inCommunityFolder: Bool
+        public let communityFolders: [String]
         public let url: String
 
         private struct Lossy: Decodable {
@@ -139,11 +143,12 @@ public struct ConversationSnapshot: Equatable {
             activeTab = (try? c.decodeIfPresent(String.self, forKey: .activeTab)) ?? ""
             availableTabs = (try? c.decodeIfPresent([String].self, forKey: .availableTabs)) ?? []
             inCommunityFolder = (try? c.decodeIfPresent(Bool.self, forKey: .inCommunityFolder)) ?? false
+            communityFolders = (try? c.decodeIfPresent([String].self, forKey: .communityFolders)) ?? []
             url = (try? c.decodeIfPresent(String.self, forKey: .url)) ?? ""
         }
 
         enum CodingKeys: String, CodingKey {
-            case items, activeTab, availableTabs, inCommunityFolder, url
+            case items, activeTab, availableTabs, inCommunityFolder, communityFolders, url
         }
     }
 
@@ -152,6 +157,7 @@ public struct ConversationSnapshot: Equatable {
                   activeTab: raw.activeTab,
                   availableTabs: raw.availableTabs,
                   inCommunityFolder: raw.inCommunityFolder,
+                  communityFolders: raw.communityFolders.filter { !$0.isEmpty },
                   pageURL: URL(string: raw.url))
     }
 

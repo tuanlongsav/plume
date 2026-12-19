@@ -65,16 +65,21 @@ extension InjectedScript {
             var m = /^\/(?:messages\/)?c\/([^\/?#]+)/.exec(String(path || ""));
             return m ? m[1] : "";
         }
+        // Same site only: a link out of Messenger is never one to click.
         function pathOf(el) {
             var href = el.getAttribute && el.getAttribute("href");
             if (!href) return "";
-            try { return new URL(href, location.href).pathname; } catch (e) { return ""; }
+            try {
+                var u = new URL(href, location.href);
+                if (u.protocol !== location.protocol || u.host !== location.host) return "";
+                return u.pathname;
+            } catch (e) { return ""; }
         }
         function outside(el) {
             return !el.closest('[role="main"]') && !el.closest('[role="banner"]');
         }
         function navControls() {
-            var out = [];
+            var out = [], seen = new Set();
             var navs = document.querySelectorAll('[role="navigation"]');
             for (var n = 0; n < navs.length; n++) {
                 var els = navs[n].querySelectorAll(
@@ -84,7 +89,7 @@ extension InjectedScript {
                     if (!outside(el) || el.closest('[role="grid"]') || el.closest('[role="row"]')) continue;
                     var li = el.closest('[role="listitem"]');
                     if (li && li.querySelector('a[href*="/t/"]')) continue;   // a channel row
-                    if (out.indexOf(el) === -1) out.push(el);
+                    if (!seen.has(el)) { seen.add(el); out.push(el); }
                 }
             }
             return out;
@@ -103,10 +108,22 @@ extension InjectedScript {
                    el.getAttribute("aria-current") === "page";
         }
         var TABS = ["all", "unread", "groups", "communities"];
+        // Communities listed by their folder (`c/<folder>/`), not yet by
+        // their channels: what a scan must open to read those channels.
+        function communityFolders(max) {
+            var out = [];
+            var links = document.querySelectorAll('[role="navigation"] a[href]');
+            for (var i = 0; i < links.length && out.length < max; i++) {
+                if (!outside(links[i])) continue;
+                var p = pathOf(links[i]), f = folderOfPath(p);
+                if (f && p.indexOf("/t/") === -1 && out.indexOf(f) === -1) out.push(f);
+            }
+            return out;
+        }
 
         window.__plumeSidebarState = function () {
             var st = { activeTab: "", availableTabs: [], inCommunityFolder: false,
-                       url: String(location.href) };
+                       communityFolders: [], url: String(location.href) };
             try {
                 var L = window.__plumeInboxNavLabels;
                 if (!L) return st;
@@ -119,6 +136,7 @@ extension InjectedScript {
                 }
                 st.inCommunityFolder = !!folderOfPath(location.pathname) &&
                     st.availableTabs.indexOf("all") === -1;
+                st.communityFolders = communityFolders(3);
             } catch (e) {}
             return st;
         };
@@ -361,7 +379,8 @@ extension InjectedScript {
         // The list and where it is, in one call: the rows alone cannot say
         // whether they are the inbox, a tab of it, or a community's channels.
         window.__plumeConvSnapshot = function (limit) {
-            var st = { activeTab: "", availableTabs: [], inCommunityFolder: false, url: "" };
+            var st = { activeTab: "", availableTabs: [], inCommunityFolder: false,
+                       communityFolders: [], url: "" };
             try { if (window.__plumeSidebarState) st = window.__plumeSidebarState(); } catch (e) {}
             var items = [];
             try { items = JSON.parse(window.__plumeConvList(limit)); } catch (e) {}
@@ -370,6 +389,7 @@ extension InjectedScript {
                 activeTab: st.activeTab || "",
                 availableTabs: st.availableTabs || [],
                 inCommunityFolder: !!st.inCommunityFolder,
+                communityFolders: st.communityFolders || [],
                 url: st.url || String(location.href)
             });
         };

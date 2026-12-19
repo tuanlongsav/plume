@@ -275,6 +275,33 @@ final class UnifiedConversationStoreTests: XCTestCase {
         XCTAssertEqual(ids(store.merged(now: t0, calendar: utc)), ["c", "a", "b"])
     }
 
+    // "Load more" scrolls Messenger's virtualised list: the read may hold only
+    // older rows now. It must not push them ahead of the newest chats.
+    func testLoadMoreAppendsOlderRows() {
+        var store = UnifiedConversationStore()
+        store.update(partition: .inbox, conversations: [chat("a", "1 phút"), chat("b", "5 phút"),
+                                                        chat("c", "1 giờ")], now: t0)
+        store.update(partition: .inbox,
+                     conversations: [chat("c", "1 giờ", unread: true), chat("d", "1 ngày"), chat("e", "2 ngày")],
+                     appendingOlder: true, now: t0, calendar: utc)
+        XCTAssertEqual(ids(store.conversations(in: .inbox)), ["a", "b", "c", "d", "e"])
+        XCTAssertTrue(store.conversations(in: .inbox)[2].unread)       // refreshed in place
+        XCTAssertEqual(ids(store.merged(now: t0, calendar: utc)), ["a", "b", "c", "d", "e"])
+    }
+
+    // Even without the flag, a read from further down a scrolled list keeps
+    // the clearly newer rows already known in front of it.
+    func testScrolledReadKeepsNewerRowsInFront() {
+        var store = UnifiedConversationStore()
+        store.update(partition: .inbox, conversations: [chat("a", "1 phút"), chat("b", "5 phút")], now: t0)
+        store.update(partition: .inbox, conversations: [chat("d", "1 ngày"), chat("e", "2 ngày")],
+                     now: t0, calendar: utc)
+        XCTAssertEqual(ids(store.conversations(in: .inbox)), ["a", "b", "d", "e"])
+        // A genuinely newer read still leads.
+        store.update(partition: .inbox, conversations: [chat("e", "vừa xong")], now: t0, calendar: utc)
+        XCTAssertEqual(ids(store.conversations(in: .inbox)), ["e", "a", "b", "d"])
+    }
+
     // MARK: Scan plan
 
     func testScanPlan() {
@@ -307,6 +334,22 @@ final class UnifiedConversationStoreTests: XCTestCase {
                                   includeGroups: true, alreadyRead: ["communities"]), ["groups", "all"])
     }
 
+    // The Communities tab may list communities, not their channels: open a
+    // few of their folders. Not when it already listed channels.
+    func testCommunityFolderSteps() {
+        typealias S = UnifiedConversationStore
+        let folders = ConversationSnapshot(items: [], activeTab: "communities",
+                                           communityFolders: ["1", "2", "2", "3", "4"])
+        XCTAssertEqual(S.communityFolderSteps(after: folders),
+                       ["community:1", "community:2", "community:3"])
+        XCTAssertEqual(S.communityFolderSteps(after: folders, alreadyRead: ["community:1"], maxFolders: 1),
+                       ["community:2"])
+        let channels = ConversationSnapshot(items: [channel("9")], activeTab: "communities",
+                                            communityFolders: ["1"])
+        XCTAssertEqual(S.communityFolderSteps(after: channels), [])
+        XCTAssertEqual(S.communityFolderSteps(after: ConversationSnapshot(items: [])), [])
+    }
+
     // MARK: Snapshot decoding
 
     func testSnapshotDecodingIsLenient() throws {
@@ -314,7 +357,7 @@ final class UnifiedConversationStoreTests: XCTestCase {
         {"items":[{"href":"https://www.facebook.com/messages/c/555/t/9001/","name":"Kênh","time":"5m"},
                   {"name":"no href"},
                   {"href":"https://www.facebook.com/someone"}],
-         "activeTab":"","inCommunityFolder":true,
+         "activeTab":"","inCommunityFolder":true,"communityFolders":["555",""],
          "url":"https://www.facebook.com/messages/c/555/t/9001/"}
         """
         let raw = try JSONDecoder().decode(ConversationSnapshot.Raw.self, from: Data(json.utf8))
@@ -322,6 +365,7 @@ final class UnifiedConversationStoreTests: XCTestCase {
         XCTAssertEqual(ids(snap.items), ["9001"])
         XCTAssertEqual(snap.availableTabs, [])
         XCTAssertTrue(snap.inCommunityFolder)
+        XCTAssertEqual(snap.communityFolders, ["555"])
         XCTAssertEqual(snap.partition, .communityFolder("555"))
     }
 }

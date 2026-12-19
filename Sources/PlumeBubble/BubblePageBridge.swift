@@ -11,10 +11,15 @@ public protocol BubblePageBridge: AnyObject {
     func expandConversationList(completion: @escaping () -> Void)
     func fetchConversationSnapshot(limit: Int, completion: @escaping (ConversationSnapshot?) -> Void)
     func switchSidebar(to target: String, completion: @escaping (Bool) -> Void)
-    func deleteConversation(_ conversation: BubbleConversation, completion: @escaping (Bool) -> Void)
+    /// Asks first. `preferredSource`: the sidebar list to try when the row
+    /// is not in the one on screen.
+    func deleteConversation(_ conversation: BubbleConversation, preferredSource: String?,
+                            completion: @escaping (Bool) -> Void)
     func setCardThreadMode(active: Bool)
     func injectThreadHelpers(completion: @escaping () -> Void)
     func openThread(url: URL, force: Bool, preferredSource: String?, completion: @escaping (Bool) -> Void)
+    /// Make an `openThread` still searching the page give up.
+    func cancelOpenThread()
     func scrollToLatest(completion: @escaping (_ settled: Bool) -> Void)
     func hideSkipLinks()
     func detectTheater(completion: @escaping (Bool) -> Void)
@@ -38,6 +43,10 @@ final class BubbleConversationFeed {
     /// A refresh asked for mid-scan; one plain read once the scan is done.
     private var refreshAfterScan: Int?
     private var lastFullScan: CFTimeInterval = -.infinity
+    /// Bumped whenever the store is changed by hand (`markRead`, `remove`)
+    /// or a scan starts or stops: a plain read already in flight then is
+    /// older than that change and must not undo it.
+    private var readGeneration: UInt64 = 0
 
     /// After a read changed what the store holds.
     var onChange: () -> Void = {}
@@ -47,20 +56,28 @@ final class BubbleConversationFeed {
     /// Long enough for React to mount the rows of the tab just clicked.
     static let mountDelay: TimeInterval = 0.32
     static let maxSideTabs = 2
+    /// Communities opened one by one when their tab lists only folders.
+    static let maxFolders = 3
 
     init(bridge: BubblePageBridge) {
         self.bridge = bridge
     }
 
-    func seed(_ conversations: [BubbleConversation], pageURL: URL?) {
+    func seed(_ conversations: [BubbleConversation], activeTab: String, pageURL: URL?) {
         guard let partition = UnifiedConversationStore.classify(
-            conversations: conversations, activeTab: "", pageURL: pageURL) else { return }
+            conversations: conversations, activeTab: activeTab, pageURL: pageURL) else { return }
         store.update(partition: partition, conversations: conversations)
     }
 
     func merged(limit: Int? = nil) -> [BubbleConversation] { store.merged(limit: limit) }
-    func markRead(id: String) { store.markRead(id: id) }
-    func remove(id: String) { store.remove(id: id) }
+    func markRead(id: String) {
+        readGeneration &+= 1
+        store.markRead(id: id)
+    }
+    func remove(id: String) {
+        readGeneration &+= 1
+        store.remove(id: id)
+    }
     func preferredSource(forID id: String) -> String? { store.preferredSource(forID: id) }
 
     /// `allowTabSwitch` only while nobody is looking at the page (the card is
@@ -79,18 +96,37 @@ final class BubbleConversationFeed {
     }
 
     /// Read only the list on screen and file it where it belongs.
-    func readCurrent(limit: Int, completion: (() -> Void)? = nil) {
+    /// `appendingOlder`: the read follows a "load more" scroll (see
+    /// `UnifiedConversationStore.update`).
+    func readCurrent(limit: Int, appendingOlder: Bool = false, completion: (() -> Void)? = nil) {
+        let gen = readGeneration
         bridge.fetchConversationSnapshot(limit: limit) { [weak self] snap in
             guard let self else { return }
-            if let snap, self.file(snap, batch: nil) { self.onChange() }
+            if self.readGeneration == gen, let snap,
+               self.file(snap, batch: nil, appendingOlder: appendingOlder) {
+                self.onChange()
+            }
             completion?()
         }
     }
 
+    /// `target`: the sidebar list a scan step switched to. A community's
+    /// folder is filed as that folder even if the page's URL has not caught
+    /// up with the click yet.
     @discardableResult
-    private func file(_ snap: ConversationSnapshot, batch: UInt64?) -> Bool {
-        guard !snap.items.isEmpty, let partition = snap.partition else { return false }
-        store.update(partition: partition, conversations: snap.items, batchRevision: batch)
+    private func file(_ snap: ConversationSnapshot, batch: UInt64?,
+                      appendingOlder: Bool = false, target: String? = nil) -> Bool {
+        guard !snap.items.isEmpty else { return false }
+        var partition = snap.partition
+        if let target, target.hasPrefix("community:") {
+            let folder = String(target.dropFirst("community:".count))
+            if snap.items.allSatisfy({ ThreadURL.communityFolder(from: $0.url) == folder }) {
+                partition = .communityFolder(folder)
+            }
+        }
+        guard let partition else { return false }
+        store.update(partition: partition, conversations: snap.items, batchRevision: batch,
+                     appendingOlder: appendingOlder)
         return true
     }
 
@@ -99,6 +135,7 @@ final class BubbleConversationFeed {
     /// overtook this one.
     func scan(limit: Int, includeGroups: Bool, completion: (() -> Void)? = nil) {
         scanGeneration &+= 1
+        readGeneration &+= 1
         let gen = scanGeneration
         isScanning = true
         lastFullScan = CACurrentMediaTime()
@@ -139,7 +176,14 @@ final class BubbleConversationFeed {
                     guard let self, self.scanGeneration == gen else { return }
                     var sideLeft = sideLeft
                     if let snap {
-                        self.file(snap, batch: batch)
+                        self.file(snap, batch: batch, target: target)
+                        // The Communities tab may list communities, not their
+                        // channels: open a few of them, then on to the rest
+                        // (which always ends on the inbox).
+                        if target == "communities" {
+                            rest = UnifiedConversationStore.communityFolderSteps(
+                                after: snap, alreadyRead: read, maxFolders: Self.maxFolders) + rest
+                        }
                         // Back from a community's channels, the inbox shows
                         // its tabs for the first time in this scan.
                         if target == "all", rest.isEmpty, sideLeft > 0 {
@@ -175,6 +219,7 @@ final class BubbleConversationFeed {
     /// own search must not have the sidebar switched under it.
     func cancelScan() {
         scanGeneration &+= 1
+        readGeneration &+= 1
         isScanning = false
         refreshAfterScan = nil
     }

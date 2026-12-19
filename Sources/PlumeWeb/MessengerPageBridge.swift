@@ -192,6 +192,14 @@ public final class MessengerPageBridge {
         }
     }
 
+    /// Cancel an `openThread` still on its retry ladder: every step of
+    /// `__plumeOpenThreadRetry` checks this sequence number.
+    public func cancelOpenThread() {
+        webView?.evaluateJavaScript(
+            "window.__plumeOpenThreadSeq = (window.__plumeOpenThreadSeq || 0) + 1;",
+            completionHandler: nil)
+    }
+
     public func scrollToLatest(completion: @escaping (_ settled: Bool) -> Void) {
         guard let webView else { completion(false); return }
         webView.evaluateJavaScript("window.__plumeScrollToLatest && window.__plumeScrollToLatest()") { result, _ in

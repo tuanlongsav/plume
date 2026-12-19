@@ -18,9 +18,11 @@ public final class ChatBubbleController: NSObject, OverlayHost {
     private var onExitBubbleMode: (() -> Void)?
 
     /// Enter bubble mode with a snapshot of the user's conversations and a
-    /// bridge to the shared Messenger web view.
+    /// bridge to the shared Messenger web view. `activeTab`: the sidebar tab
+    /// that snapshot was read from, so it is filed under the right list.
     @discardableResult
     public static func show(conversations: [BubbleConversation],
+                            activeTab: String = "",
                             bridge: BubblePageBridge,
                             onExit: @escaping () -> Void) -> ChatBubbleController {
         if let existing = shared { return existing }
@@ -30,7 +32,7 @@ public final class ChatBubbleController: NSObject, OverlayHost {
         // Right-click menus — ours and WebKit's in the card — must open over a
         // fullscreen app too, not on Plume's desktop Space.
         ChipMenuLift.observeAllMenus()
-        c.build(conversations)
+        c.build(conversations, activeTab: activeTab)
         return c
     }
 
@@ -173,7 +175,7 @@ public final class ChatBubbleController: NSObject, OverlayHost {
 
     // MARK: Build & Chain Lifecycle
 
-    private func build(_ conversations: [BubbleConversation]) {
+    private func build(_ conversations: [BubbleConversation], activeTab: String) {
         // App chip heads the chain, then contacts newest → oldest, capped by setting.
         let capped = Array(conversations.prefix(Preferences.bubbleLimit))
         let entries: [BubbleConversation?] = [nil] + capped.map { $0 }
@@ -201,7 +203,7 @@ public final class ChatBubbleController: NSObject, OverlayHost {
         // Whatever list the page was on when bubble mode started (a community's
         // channels, the Groups tab), read the others too, so personal chats and
         // group chats share the one chain from the start.
-        feed.seed(conversations, pageURL: pageBridge.webView.url)
+        feed.seed(conversations, activeTab: activeTab, pageURL: pageBridge.webView.url)
         feed.scan(limit: chainReadLimit, includeGroups: true)
     }
 

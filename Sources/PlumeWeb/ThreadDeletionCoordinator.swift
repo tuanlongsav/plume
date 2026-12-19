@@ -33,7 +33,7 @@ final class ThreadDeletionCoordinator: NSObject {
             guard let self else { return }
             let id = ThreadURL.id(from: url)
             let name = convos.first { ThreadURL.id(from: $0.url) == id }?.name ?? ""
-            self.presentConfirmationAndDelete(url: url, name: name, completion: nil)
+            self.presentConfirmationAndDelete(url: url, name: name, preferredSource: nil, completion: nil)
         }
     }
 
@@ -61,14 +61,18 @@ final class ThreadDeletionCoordinator: NSObject {
     /// Ask first — Messenger cannot restore a deleted chat — then run
     /// Messenger's own delete flow. `completion` gets true only when the
     /// conversation is really gone.
-    func confirmAndDeleteConversation(url: URL, name: String,
+    /// `preferredSource`: the sidebar list (`groups`, `communities`,
+    /// `community:<folder>`) the chat was read from, for when its row is not
+    /// in the list on screen (the bubble picker lists every list at once).
+    func confirmAndDeleteConversation(url: URL, name: String, preferredSource: String? = nil,
                                       completion: ((Bool) -> Void)? = nil) {
         guard !isDeleting else { completion?(false); return }
         isDeleting = true
-        presentConfirmationAndDelete(url: url, name: name, completion: completion)
+        presentConfirmationAndDelete(url: url, name: name, preferredSource: preferredSource,
+                                     completion: completion)
     }
 
-    private func presentConfirmationAndDelete(url: URL, name: String,
+    private func presentConfirmationAndDelete(url: URL, name: String, preferredSource: String?,
                                               completion: ((Bool) -> Void)?) {
         let alert = NSAlert()
         alert.alertStyle = .warning
@@ -94,22 +98,43 @@ final class ThreadDeletionCoordinator: NSObject {
                 completion?(false)
                 return
             }
-            self.runDelete(url: url, completion: completion)
+            self.runDelete(url: url, preferredSource: preferredSource, completion: completion)
         }
     }
 
-    private func runDelete(url: URL, completion: ((Bool) -> Void)?) {
+    /// Only after the user confirmed. A row missing from the list on screen
+    /// gets one more try in the list it was read from, which is shown for
+    /// that and then put back to the inbox; the delete flow itself is
+    /// unchanged (exact matches only, backs out when a step is missing).
+    private func runDelete(url: URL, preferredSource: String?, completion: ((Bool) -> Void)?) {
         guard let pageBridge else {
             isDeleting = false
             completion?(false)
             return
         }
-        pageBridge.deleteThread(url: url) { [weak self] outcome in
+        let finish: (ThreadDeleteOutcome) -> Void = { [weak self] outcome in
             self?.isDeleting = false
             if let message = outcome.failureMessage { self?.showDeleteFailure(message) }
             completion?(outcome == .ok)
         }
+        pageBridge.deleteThread(url: url) { [weak self, weak pageBridge] outcome in
+            guard outcome == .noRow, let source = preferredSource, !source.isEmpty,
+                  let self, let pageBridge else { finish(outcome); return }
+            pageBridge.switchSidebar(to: source) { [weak self, weak pageBridge] switched in
+                guard switched, self != nil, let pageBridge else { finish(outcome); return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.mountDelay) { [weak pageBridge] in
+                    guard let pageBridge else { finish(outcome); return }
+                    pageBridge.deleteThread(url: url) { [weak pageBridge] retried in
+                        if source != "all" { pageBridge?.switchSidebar(to: "all") { _ in } }
+                        finish(retried)
+                    }
+                }
+            }
+        }
     }
+
+    /// Long enough for React to mount the rows of the list just shown.
+    private static let mountDelay: TimeInterval = 0.32
 
     private func showDeleteFailure(_ message: String) {
         let alert = NSAlert()

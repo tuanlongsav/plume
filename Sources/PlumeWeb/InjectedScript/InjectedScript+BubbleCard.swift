@@ -63,8 +63,12 @@ extension InjectedScript {
         function sources() {
             var out = [];
             function add(s) { if (s && out.indexOf(s) === -1) out.push(String(s)); }
-            add(preferredSource);
             var m = /\/c\/([^\/?#]+)\//.exec(String(href || ""));
+            // On another community's channel list, neither the Communities
+            // tab nor the target's folder is in reach: back to the inbox first.
+            var here = /^\/(?:messages\/)?c\/([^\/?#]+)/.exec(String(location.pathname || ""));
+            if (m && here && here[1] !== m[1]) add("all");
+            add(preferredSource);
             if (m) { add("communities"); add("groups"); add("community:" + m[1]); add("all"); }
             else { add("all"); add("groups"); }
             return out;

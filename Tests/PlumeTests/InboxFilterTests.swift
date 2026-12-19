@@ -82,7 +82,7 @@ final class InboxNavTests: XCTestCase {
 
     /// A stand-in sidebar: one navigation landmark holding `controls`, each
     /// with a label, an aria state and a click counter.
-    private func sidebar(path: String, controls: String) -> JSContext {
+    private func sidebar(path: String, controls: String, links: String = "[]") -> JSContext {
         let c = JSContext()!
         c.evaluateScript("""
         var window = this;
@@ -98,10 +98,30 @@ final class InboxNavTests: XCTestCase {
                 click: function () { clicked.push(label); }
             };
         }
+        location.protocol = "https:"; location.host = "www.facebook.com";
+        // Just enough of URL for absolute and root-relative links.
+        function URL(href, base) {
+            var m = new RegExp('^(https?:)//([^/]+)(/[^?#]*)?').exec(href);
+            if (m) { this.protocol = m[1]; this.host = m[2]; this.pathname = m[3] || "/"; return; }
+            this.protocol = location.protocol; this.host = location.host;
+            this.pathname = String(href).split(/[?#]/)[0];
+        }
+        function anchor(href) {
+            return {
+                textContent: "", click: function () { clicked.push(href); },
+                closest: function () { return null; },
+                getAttribute: function (n) { return n === "href" ? href : null; }
+            };
+        }
         var CONTROLS = \(controls);
+        var LINKS = \(links);
         var NAV = { querySelectorAll: function () { return CONTROLS; } };
         var document = {
-            querySelectorAll: function (sel) { return sel === '[role="navigation"]' ? [NAV] : []; }
+            querySelectorAll: function (sel) {
+                if (sel === '[role="navigation"]') return [NAV];
+                if (sel === '[role="navigation"] a[href]') return LINKS;
+                return [];
+            }
         };
         """)
         c.evaluateScript(InjectedScript.inboxNavMatchJS)
@@ -141,6 +161,26 @@ final class InboxNavTests: XCTestCase {
         // Already in that community's folder.
         XCTAssertEqual(c.evaluateScript("window.__plumeSwitchSidebar('community:555')")?.toBool(), true)
         XCTAssertEqual(c.evaluateScript("window.__plumeSwitchSidebar('groups')")?.toBool(), false)
+    }
+
+    // The Communities tab can list communities by folder; the scan opens
+    // them. Links off the site never count and are never clicked.
+    func testCommunityFoldersAndSameSiteLinksOnly() {
+        let c = sidebar(path: "/messages/t/1/", controls: """
+        [control("Tất cả", { "aria-selected": "true" }), control("Cộng đồng")]
+        """, links: """
+        [anchor("https://example.org/messages/c/666/"),
+         anchor("/messages/c/555/"), anchor("/messages/c/555/t/9/"),
+         anchor("https://www.facebook.com/messages/c/777/"),
+         anchor("/messages/c/888/"), anchor("/messages/c/999/")]
+        """)
+        let st = c.evaluateScript("JSON.stringify(window.__plumeSidebarState().communityFolders)")!.toString()
+        XCTAssertEqual(st, #"["555","777","888"]"#)
+        XCTAssertEqual(c.evaluateScript("window.__plumeSwitchSidebar('community:666')")?.toBool(), false)
+        XCTAssertEqual(c.evaluateScript("clicked.length")?.toInt32(), 0)
+        XCTAssertEqual(c.evaluateScript("window.__plumeSwitchSidebar('community:777')")?.toBool(), true)
+        XCTAssertEqual(c.evaluateScript("clicked.join('|')")?.toString(),
+                       "https://www.facebook.com/messages/c/777/")
     }
 
     /// The row to open is in another list: the lists are shown one by one,
@@ -205,6 +245,32 @@ final class InboxNavTests: XCTestCase {
         """)
         XCTAssertEqual(c.evaluateScript("switched.join(',')")?.toString(), "community:555")
         XCTAssertEqual(c.evaluateScript("r")?.toBool(), true)
+    }
+
+    // From community A's channel list, a channel of community B: the inbox
+    // first, since neither the Communities tab nor B's folder is reachable.
+    func testOpenThreadRetryLeavesAnotherCommunityFirst() {
+        let c = retryContext()
+        c.evaluateScript("""
+        location.pathname = "/messages/c/111/t/5/";
+        var r = "pending";
+        window.__plumeOpenThreadRetry("https://www.facebook.com/messages/c/555/t/9001/", false, "community:555")
+            .then(function (v) { r = v; });
+        drain();
+        """)
+        XCTAssertEqual(c.evaluateScript("switched.join(',')")?.toString(),
+                       "all,community:555")
+        XCTAssertEqual(c.evaluateScript("r")?.toBool(), true)
+
+        // Same community: no detour.
+        let same = retryContext()
+        same.evaluateScript("""
+        location.pathname = "/messages/c/555/t/5/";
+        window.__plumeOpenThreadRetry("https://www.facebook.com/messages/c/555/t/9001/", false, "")
+            .then(function () {});
+        drain();
+        """)
+        XCTAssertEqual(same.evaluateScript("switched[0]")?.toString(), "communities")
     }
 
     func testOpenThreadRetryGivesUpAfterEveryList() {

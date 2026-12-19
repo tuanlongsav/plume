@@ -27,13 +27,34 @@ public enum InjectedScript {
     /// in the navigation's grid come first: that is the list itself on both
     /// messenger.com and facebook.com/messages. A community's channel list is
     /// built from `[role=listitem]`s in a `[role=list]` instead, so those count
-    /// too; one row per link, since a listitem can sit inside a row. Spliced
+    /// too; one leaf row per link, since a listitem can sit inside a row. Spliced
     /// into each script that needs it, like `normJS`; function declarations,
     /// so they are hoisted.
     public static let listRowsJS = #"""
     function plumeRowLines(el) {
         return (el.innerText || el.textContent || "").split("\n")
             .map(function (x) { return x.trim(); }).filter(Boolean);
+    }
+    // A row or listitem that wraps other chats' rows is a container, not a
+    // chat: clicking or deleting "its" link would hit whichever chat comes
+    // first inside it. Only leaf rows count.
+    function plumeIsRowContainer(r) {
+        try {
+            var inner = r.querySelectorAll('[role="row"], [role="listitem"]');
+            for (var j = 0; j < inner.length; j++) {
+                if (inner[j] === r) continue;
+                var l = inner[j].querySelector('a[role="link"][href]');
+                if (l && String(l.href).indexOf('/t/') !== -1) return true;
+            }
+            var links = r.querySelectorAll('a[role="link"][href]'), first = "";
+            for (var k = 0; k < links.length; k++) {
+                var h = String(links[k].href || "");
+                if (h.indexOf('/t/') === -1) continue;
+                if (!first) first = h;
+                else if (h !== first) return true;
+            }
+        } catch (e) {}
+        return false;
     }
     function plumeListRows() {
         var all = document.querySelectorAll('[role="row"], [role="navigation"] [role="listitem"]');
@@ -43,6 +64,7 @@ public enum InjectedScript {
             if (r.closest('[role="main"]') || r.closest('[role="banner"]')) continue;
             var link = r.querySelector('a[role="link"][href]');
             if (!link || link.href.indexOf('/t/') === -1) continue;
+            if (plumeIsRowContainer(r)) continue;
             var listed = r.closest('[role="navigation"] [role="grid"]') ||
                          r.closest('[role="navigation"] [role="list"]');
             var seen = listed ? seenIn : seenOther;

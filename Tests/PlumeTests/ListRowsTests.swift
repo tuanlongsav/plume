@@ -78,6 +78,48 @@ final class ListRowsTests: XCTestCase {
         XCTAssertEqual(loose, ["loose-a"])
     }
 
+    // A listitem wrapping two chats' rows is not a chat: only the leaves
+    // A and B are listed, never the container (whose first link is A's, so
+    // deleting "it" would delete A).
+    func testContainerRowsAreSkipped() {
+        let ctx = JSContext()!
+        ctx.evaluateScript("""
+        var LIST = '[role="navigation"] [role="list"]';
+        function link(href) { return { href: href }; }
+        function el(id, links, kids) {
+            return {
+                id: id,
+                closest: function (sel) { return sel === LIST ? {} : null; },
+                querySelector: function (sel) {
+                    if (sel === 'a[role="link"][href]') return links[0] || null;
+                    return null;
+                },
+                querySelectorAll: function (sel) {
+                    return sel === 'a[role="link"][href]' ? links : (kids || []);
+                }
+            };
+        }
+        var A = el("A", [link("https://www.facebook.com/messages/c/5/t/1/")]);
+        var B = el("B", [link("https://www.facebook.com/messages/c/5/t/2/")]);
+        var BOX = el("box", [A.querySelector('a[role="link"][href]'), B.querySelector('a[role="link"][href]')],
+                     [A, B]);
+        // Same href twice (avatar and name links) is still one chat.
+        var C = el("C", [link("https://www.facebook.com/messages/t/3/"), link("https://www.facebook.com/messages/t/3/")]);
+        var ROWS = [BOX, A, B, C];
+        var document = { querySelectorAll: function () { return ROWS; } };
+        """)
+        ctx.evaluateScript(InjectedScript.listRowsJS)
+        let ids = ctx.evaluateScript("plumeListRows().map(function (r) { return r.id; })")?.toArray() as? [String]
+        XCTAssertEqual(ids, ["A", "B", "C"])
+        // Two different chats' links in one row, with no inner rows: a container too.
+        ctx.evaluateScript("""
+        ROWS = [el("mixed", [link("https://www.facebook.com/messages/t/8/"),
+                             link("https://www.facebook.com/messages/t/9/")])];
+        """)
+        let mixed = ctx.evaluateScript("plumeListRows().length")?.toInt32()
+        XCTAssertEqual(mixed, 0)
+    }
+
     // Unread has three tells, and a Vietnamese UI shows only the last two.
     func testRowUnreadSignals() {
         let ctx = JSContext()!

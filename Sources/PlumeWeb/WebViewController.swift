@@ -277,9 +277,11 @@ public final class WebViewController: NSViewController {
         threadDeletion.deleteCurrentConversation()
     }
 
-    public func confirmAndDeleteConversation(url: URL, name: String,
+    public func confirmAndDeleteConversation(url: URL, name: String, preferredSource: String? = nil,
                                              completion: ((Bool) -> Void)? = nil) {
-        threadDeletion.confirmAndDeleteConversation(url: url, name: name, completion: completion)
+        threadDeletion.confirmAndDeleteConversation(url: url, name: name,
+                                                    preferredSource: preferredSource,
+                                                    completion: completion)
     }
 
     public func jumpToConversation(_ n: Int) { pageBridge.runConversationAction("jumpTo(\(n))") }

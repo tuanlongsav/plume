@@ -34,6 +34,12 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
     /// Timestamp of the last `open()` to filter spurious fullscreen `resignKey` bounces.
     private var openedAt: CFTimeInterval = 0
 
+    /// Bumped by every thread open, collapse and dismiss: an open still
+    /// searching the page for its row is stale once this moves on, and must
+    /// not mark the chat read, move `lastOpenedIndex` or settle the card
+    /// under a newer one.
+    private var openGeneration: UInt64 = 0
+
     private let fixupLadder = DelayedLadder()
     private let scrollLadder = DelayedLadder()
     private static let fixupDelays: [TimeInterval] = [0, 0.15, 0.4, 0.9, 1.6, 2.6, 4.0]
@@ -130,6 +136,7 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
         // put back by the bubble controller, which owns the scans.)
         isExpanded = false
         showingPicker = false
+        cancelThreadOpen()
         pushCardClip()
         releaseWebView()
         theater.stopPolling()
@@ -239,9 +246,7 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
 
         if let convo {
             onPromoteConversation(convo)
-            feed.markRead(id: convo.id)
             showThread(convo.url)
-            onClearBadgeForConversation(convo.id)
         } else {
             showPicker()
         }
@@ -327,6 +332,7 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
     func collapse() {
         guard isExpanded else { return }
         cancelPendingCollapse()
+        cancelThreadOpen()
         theater.stopPolling()
         if theater.isActive { theater.exit(restore: true) }
         isExpanded = false
@@ -431,16 +437,34 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
         // A picker scan switching the sidebar's tabs would pull the list out
         // from under the row search below.
         feed.cancelScan()
+        openGeneration &+= 1
+        let gen = openGeneration
         // Patch helpers onto the live page first, then click the inbox row
         // before the card stylesheet hides it again.
         pageBridge.injectThreadHelpers { [weak self] in
-            self?.openThreadInPage(url, force: alreadyOpen)
+            guard let self, self.openGeneration == gen else { return }
+            self.openThreadInPage(url, force: alreadyOpen, generation: gen)
         }
     }
 
-    private func openThreadInPage(_ url: URL, force: Bool) {
+    /// Stop an open still searching the page (its ladder can switch the
+    /// sidebar's lists for a second or more) when the card folds or goes.
+    private func cancelThreadOpen() {
+        openGeneration &+= 1
+        pageBridge.cancelOpenThread()
+    }
+
+    /// The thread is on screen: only now is it read.
+    private func didOpenThread(_ url: URL) {
+        let id = ThreadURL.id(from: url) ?? url.absoluteString
+        feed.markRead(id: id)
+        onClearBadgeForConversation(id)
+    }
+
+    private func openThreadInPage(_ url: URL, force: Bool, generation gen: UInt64) {
         guard let live = webView.url, Plume.isInternal(live) else {
             webView.load(URLRequest(url: url))
+            didOpenThread(url)
             settleCard()
             return
         }
@@ -448,7 +472,7 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
         // screen does not have it (a community's channel, an older group).
         let source = ThreadURL.id(from: url).flatMap { feed.preferredSource(forID: $0) }
         pageBridge.openThread(url: url, force: force, preferredSource: source) { [weak self] opened in
-            guard let self else { return }
+            guard let self, self.openGeneration == gen else { return }
             // Never `load()` a thread URL on top of a live Messenger session:
             // a reload tears down the inbox and wipes every contact bubble.
             if !opened {
@@ -457,6 +481,7 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
                 if !ThreadURL.isMessagesSurface(self.webView.url) {
                     PlumeTrace.log("  openThread: off the messages pages, loading the thread")
                     self.webView.load(URLRequest(url: url))
+                    self.didOpenThread(url)
                     self.settleCard()
                     return
                 }
@@ -466,6 +491,8 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
                     self.physics.store.lastOpenedIndex = i
                     self.onWake()
                 }
+            } else {
+                self.didOpenThread(url)
             }
             self.settleCard()
         }
@@ -512,13 +539,13 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
             guard let self else { return }
             self.onSpawnConversation(convo)
             self.physics.store.lastOpenedIndex = self.physics.store.index(forID: convo.id) ?? 0
-            self.feed.markRead(id: convo.id)
-            self.onClearBadgeForConversation(convo.id)
             self.showThread(convo.url)
         }
         listView.onLoadMore = { [weak self] in self?.loadMorePicker() }
         listView.onDelete = { [weak self] convo in
-            self?.pageBridge.deleteConversation(convo) { [weak self] deleted in
+            guard let self else { return }
+            let source = self.feed.preferredSource(forID: convo.id)
+            self.pageBridge.deleteConversation(convo, preferredSource: source) { [weak self] deleted in
                 guard let self, deleted else { return }
                 self.feed.remove(id: convo.id)
                 self.onRemoveConversationHead(convo.id)
@@ -564,7 +591,7 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
         let finish: () -> Void = { [weak self] in
             guard let self else { return }
             let want = self.pickerLimit
-            self.feed.readCurrent(limit: want) { [weak self] in
+            self.feed.readCurrent(limit: want, appendingOlder: expandFirst) { [weak self] in
                 guard let self, self.showingPicker else { return }
                 let convos = self.feed.merged(limit: want)
                 let grew = convos.count > self.lastPickerCount

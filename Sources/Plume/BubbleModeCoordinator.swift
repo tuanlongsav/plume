@@ -36,10 +36,12 @@ final class MainBubblePageBridge: BubblePageBridge {
         controller.switchSidebar(to: target, completion: completion)
     }
 
-    func deleteConversation(_ conversation: BubbleConversation, completion: @escaping (Bool) -> Void) {
+    func deleteConversation(_ conversation: BubbleConversation, preferredSource: String?,
+                            completion: @escaping (Bool) -> Void) {
         guard let controller else { completion(false); return }
         controller.confirmAndDeleteConversation(
-            url: conversation.url, name: conversation.name, completion: completion)
+            url: conversation.url, name: conversation.name,
+            preferredSource: preferredSource, completion: completion)
     }
 
     func setCardThreadMode(active: Bool) {
@@ -55,6 +57,10 @@ final class MainBubblePageBridge: BubblePageBridge {
         guard let controller else { completion(false); return }
         controller.pageBridge.openThread(url: url, force: force, preferredSource: preferredSource,
                                          completion: completion)
+    }
+
+    func cancelOpenThread() {
+        controller?.pageBridge.cancelOpenThread()
     }
 
     func scrollToLatest(completion: @escaping (_ settled: Bool) -> Void) {
@@ -144,7 +150,7 @@ final class BubbleModeCoordinator {
 
     private func startEnter(announce: Bool) {
         let gen = enterGate.begin()
-        enter(announce: announce, attempt: 0, wentToChats: false, generation: gen)
+        enter(announce: announce, attempt: 0, wentToChats: false, leftFilter: false, generation: gen)
     }
 
     /// Restoring is patient, which means it can still be pending when the user
@@ -156,7 +162,10 @@ final class BubbleModeCoordinator {
 
     /// `wentToChats`: this attempt sequence loaded the chat list itself, so it
     /// must wait for it even when the user asked, instead of failing at once.
-    private func enter(announce: Bool, attempt: Int, wentToChats: Bool, generation: UInt64) {
+    /// `leftFilter`: an empty read came from a filter tab (Unread with
+    /// nothing unread, say) and the sidebar was already sent back to All.
+    private func enter(announce: Bool, attempt: Int, wentToChats: Bool, leftFilter: Bool,
+                       generation: UInt64) {
         guard enterGate.isCurrent(generation), !isOpen else { return }
         var wentToChats = wentToChats
         if controller.isOnLoginPage {
@@ -174,10 +183,28 @@ final class BubbleModeCoordinator {
             controller.goToChats()
             wentToChats = true
         }
-        controller.fetchConversations(limit: Preferences.bubbleLimit) { [weak self] convos in
+        controller.fetchConversationSnapshot(limit: Preferences.bubbleLimit) { [weak self] snap in
             guard let self, self.enterGate.isCurrent(generation), !self.isOpen else { return }
             // The user may have decided for themselves while this was in flight.
             if !announce, !Preferences.bubbleMode { return }
+            let convos = snap?.items ?? []
+            let activeTab = snap?.activeTab ?? ""
+            // An empty filter tab is not an empty inbox: back to All, read again.
+            if convos.isEmpty, !leftFilter, !activeTab.isEmpty, activeTab != "all" {
+                self.controller.switchSidebar(to: "all") { [weak self] switched in
+                    guard let self, self.enterGate.isCurrent(generation), !self.isOpen else { return }
+                    guard switched else {
+                        self.enter(announce: announce, attempt: attempt, wentToChats: wentToChats,
+                                   leftFilter: true, generation: generation)
+                        return
+                    }
+                    self.enterGate.scheduleRetry(after: 0.35, token: generation) { [weak self] in
+                        self?.enter(announce: announce, attempt: attempt, wentToChats: wentToChats,
+                                    leftFilter: true, generation: generation)
+                    }
+                }
+                return
+            }
             // Never hide the main window with nothing to replace it.
             guard !convos.isEmpty else {
                 if !announce || wentToChats, attempt < 8 {
@@ -189,7 +216,8 @@ final class BubbleModeCoordinator {
                             guard self.restoreStillWanted else { return }
                         }
                         self.enter(announce: announce, attempt: attempt + 1,
-                                   wentToChats: wentToChats, generation: generation)
+                                   wentToChats: wentToChats, leftFilter: leftFilter,
+                                   generation: generation)
                     }
                     return
                 }
@@ -207,6 +235,7 @@ final class BubbleModeCoordinator {
             let bridge = MainBubblePageBridge(webView: lent, controller: self.controller)
             ChatBubbleController.show(
                 conversations: convos,
+                activeTab: activeTab,
                 bridge: bridge,
                 onExit: { [weak self] in self?.exit() }
             )

@@ -179,13 +179,37 @@ public struct UnifiedConversationStore {
         return side + ["all"]
     }
 
+    /// After the Communities tab was read: the community folders to open, one
+    /// by one, when the tab listed communities rather than their channels.
+    /// None when it already showed channels (`/t/` rows were read).
+    public static func communityFolderSteps(after snapshot: ConversationSnapshot,
+                                            alreadyRead: Set<String> = [],
+                                            maxFolders: Int = 3) -> [String] {
+        guard snapshot.items.isEmpty else { return [] }
+        var out: [String] = []
+        for folder in snapshot.communityFolders where !folder.isEmpty {
+            let step = "community:" + folder
+            if !alreadyRead.contains(step), !out.contains(step) { out.append(step) }
+        }
+        return Array(out.prefix(max(0, maxFolders)))
+    }
+
     /// File a read of one list. Rows come in Messenger's order (newest
     /// first); rows the read did not reach stay behind them. An empty read
     /// says nothing about the list and is ignored.
+    ///
+    /// `appendingOlder`: the read follows a "load more" scroll, so Messenger's
+    /// virtualised list may hold only older rows now. The known order stays,
+    /// known rows are refreshed in place and only newly revealed rows are
+    /// added, at the end. Otherwise the read leads — but a row already known
+    /// to be clearly newer than the read's first row (the read came from
+    /// further down a scrolled list) still stays in front of it.
     public mutating func update(partition: ConversationPartition,
                                 conversations: [BubbleConversation],
                                 batchRevision: UInt64? = nil,
-                                now: Date = Date()) {
+                                appendingOlder: Bool = false,
+                                now: Date = Date(),
+                                calendar: Calendar = .current) {
         guard !conversations.isEmpty else { return }
         revision &+= 1
         let old = partitions[partition] ?? []
@@ -199,8 +223,41 @@ public struct UnifiedConversationStore {
             if let prev = cached[convo.id] { item = Self.carryOver(item, from: prev) }
             fresh.append(item)
         }
-        let tail = old.filter { !seen.contains($0.convo.id) }
-        partitions[partition] = Array((fresh + tail).prefix(Self.partitionCap))
+
+        let result: [Item]
+        if appendingOlder {
+            var byID: [String: Item] = [:]
+            for item in fresh { byID[item.convo.id] = item }
+            var placed = Set<String>()
+            var kept: [Item] = []
+            for item in old where placed.insert(item.convo.id).inserted {
+                kept.append(byID[item.convo.id] ?? item)
+            }
+            result = kept + fresh.filter { !placed.contains($0.convo.id) }
+        } else {
+            let tail = old.filter { !seen.contains($0.convo.id) }
+            if let lead = fresh.first, let leadAge = Self.age(of: lead, now: now, calendar: calendar) {
+                // A minute of slack: two reads of "5 phút" a few seconds apart.
+                let newer = tail.filter {
+                    guard let a = Self.age(of: $0, now: now, calendar: calendar) else { return false }
+                    return a + 1 < leadAge
+                }
+                let newerIDs = Set(newer.map(\.convo.id))
+                result = newer + fresh + tail.filter { !newerIDs.contains($0.convo.id) }
+            } else {
+                result = fresh + tail
+            }
+        }
+        partitions[partition] = Array(result.prefix(Self.partitionCap))
+    }
+
+    /// Minutes since a row's last message, counted to `now`; nil without a
+    /// readable timestamp.
+    private static func age(of item: Item, now: Date, calendar: Calendar) -> Int? {
+        guard let age = ConversationRecency.ageMinutes(from: item.convo.time,
+                                                       now: item.capturedAt, calendar: calendar)
+        else { return nil }
+        return age + max(0, Int(now.timeIntervalSince(item.capturedAt) / 60))
     }
 
     /// A row read while the list was hidden (the card shows a thread) has no
@@ -311,13 +368,7 @@ public struct UnifiedConversationStore {
     /// readable timestamp sits between its neighbours, and Messenger's own
     /// order within one list is never overturned.
     private static func monotonicAges(_ items: [Item], now: Date, calendar: Calendar) -> [Int] {
-        let known: [Int?] = items.map { item in
-            guard let age = ConversationRecency.ageMinutes(from: item.convo.time,
-                                                           now: item.capturedAt, calendar: calendar)
-            else { return nil }
-            let elapsed = max(0, Int(now.timeIntervalSince(item.capturedAt) / 60))
-            return age + elapsed
-        }
+        let known: [Int?] = items.map { age(of: $0, now: now, calendar: calendar) }
         let anyKnown = known.contains { $0 != nil }
         var out: [Int] = []
         out.reserveCapacity(items.count)
