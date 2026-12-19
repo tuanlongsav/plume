@@ -79,6 +79,56 @@ final class ThreadDeleteTests: XCTestCase {
         XCTAssertNil(ctx.exception, ctx.exception?.toString() ?? "")
     }
 
+    // A community's folder is linked only from the Communities tab, and
+    // that tab is gone inside another community's channel list.
+    func testSidebarRoutesToACommunityGoThroughItsTab() {
+        XCTAssertEqual(ThreadDeletionCoordinator.sidebarRoutes(to: "community:555"),
+                       [["community:555"], ["communities", "community:555"],
+                        ["all", "communities", "community:555"]])
+        XCTAssertEqual(ThreadDeletionCoordinator.sidebarRoutes(to: "groups"), [["groups"]])
+        XCTAssertEqual(ThreadDeletionCoordinator.sidebarRoutes(to: "all"), [["all"]])
+    }
+
+    // The wait for the row's "⋯" button lets the page move on; the menu is
+    // opened only if the row is still in the list and still this chat's.
+    func testRecycledRowIsCheckedAgainBeforeOpeningMenu() {
+        ctx.evaluateScript("""
+        var window = this, result, clicks;
+        var button = {
+            getAttribute: function () { return "Menu"; },
+            click: function () { clicks++; throw new Error("menu clicked"); }
+        };
+        var link = { href: "/messages/t/1/" };
+        var row = {
+            isConnected: true,
+            closest: function () { return null; },
+            querySelector: function () { return link; },
+            querySelectorAll: function (sel) { return sel.indexOf("button") >= 0 ? [button] : []; }
+        };
+        var document = { querySelectorAll: function (sel) {
+            return sel.indexOf('[role="row"]') === 0 ? [row] : [];
+        }};
+        async function removeChat(href) {
+            \(InjectedScript.deleteThreadJS)
+        }
+        function start() {
+            clicks = 0; result = "pending";
+            row.isConnected = true; link = { href: "/messages/t/1/" };
+            removeChat(link.href).then(function (v) { result = v; }, function (e) { result = e.message; });
+        }
+        """)
+        XCTAssertNil(ctx.exception, ctx.exception?.toString() ?? "")
+        // React reuses or unmounts the row during the await for its menu.
+        for change in ["row.isConnected = false", "link.href = '/messages/t/2/'", "link = null"] {
+            ctx.evaluateScript("start(); \(change)")
+            XCTAssertEqual(ctx.evaluateScript("result")?.toString(), "no-row", change)
+            XCTAssertEqual(ctx.evaluateScript("clicks")?.toInt32(), 0, change)
+        }
+        ctx.evaluateScript("start()")
+        XCTAssertEqual(ctx.evaluateScript("result")?.toString(), "menu clicked")
+        XCTAssertEqual(ctx.evaluateScript("clicks")?.toInt32(), 1)
+    }
+
     // The thread helpers are spliced into the document-start script and also
     // evaluated on their own; a syntax slip in either breaks every card open.
     func testInjectedScriptsParse() {

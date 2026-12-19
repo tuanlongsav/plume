@@ -310,12 +310,13 @@ final class UnifiedConversationStoreTests: XCTestCase {
         // On the inbox with nothing more to read.
         XCTAssertEqual(S.scanPlan(activeTab: "all", availableTabs: ["all", "unread"],
                                   inCommunityFolder: false, includeGroups: true), [])
-        // Communities always; Groups only when asked for.
+        // Communities always; Groups only when asked for, and then first:
+        // reading Communities can end in a channel list, which has no tabs.
         XCTAssertEqual(S.scanPlan(activeTab: "all", availableTabs: tabs,
                                   inCommunityFolder: false, includeGroups: false), ["communities", "all"])
         XCTAssertEqual(S.scanPlan(activeTab: "all", availableTabs: tabs,
                                   inCommunityFolder: false, includeGroups: true),
-                       ["communities", "groups", "all"])
+                       ["groups", "communities", "all"])
         // No Communities tab: Groups stands in for it.
         XCTAssertEqual(S.scanPlan(activeTab: "all", availableTabs: ["all", "groups"],
                                   inCommunityFolder: false, includeGroups: false), ["groups", "all"])
@@ -327,7 +328,7 @@ final class UnifiedConversationStoreTests: XCTestCase {
         // A community's channel list shows no tabs at all.
         XCTAssertEqual(S.scanPlan(activeTab: "", availableTabs: [],
                                   inCommunityFolder: true, includeGroups: true), ["all"])
-        // Bounded, and nothing read twice.
+        // Bounded (Communities is the one kept), and nothing read twice.
         XCTAssertEqual(S.scanPlan(activeTab: "all", availableTabs: tabs, inCommunityFolder: false,
                                   includeGroups: true, maxSideTabs: 1), ["communities", "all"])
         XCTAssertEqual(S.scanPlan(activeTab: "all", availableTabs: tabs, inCommunityFolder: false,
@@ -335,13 +336,17 @@ final class UnifiedConversationStoreTests: XCTestCase {
     }
 
     // The Communities tab may list communities, not their channels: open a
-    // few of their folders. Not when it already listed channels.
+    // few of their folders, back through the inbox and the tab in between
+    // (a channel list links to neither the tab nor the next community). Not
+    // when it already listed channels.
     func testCommunityFolderSteps() {
         typealias S = UnifiedConversationStore
         let folders = ConversationSnapshot(items: [], activeTab: "communities",
                                            communityFolders: ["1", "2", "2", "3", "4"])
         XCTAssertEqual(S.communityFolderSteps(after: folders),
-                       ["community:1", "community:2", "community:3"])
+                       ["community:1", "all", "communities", "community:2",
+                        "all", "communities", "community:3"])
+        XCTAssertEqual(S.communityFolderSteps(after: folders, maxFolders: 0), [])
         XCTAssertEqual(S.communityFolderSteps(after: folders, alreadyRead: ["community:1"], maxFolders: 1),
                        ["community:2"])
         let channels = ConversationSnapshot(items: [channel("9")], activeTab: "communities",
@@ -367,5 +372,10 @@ final class UnifiedConversationStoreTests: XCTestCase {
         XCTAssertTrue(snap.inCommunityFolder)
         XCTAssertEqual(snap.communityFolders, ["555"])
         XCTAssertEqual(snap.partition, .communityFolder("555"))
+        // A page script older than `scrolledDown` does not send it.
+        XCTAssertFalse(snap.scrolledDown)
+        let scrolled = try JSONDecoder().decode(
+            ConversationSnapshot.Raw.self, from: Data(#"{"items":[],"scrolledDown":true}"#.utf8))
+        XCTAssertTrue(ConversationSnapshot(raw: scrolled).scrolledDown)
     }
 }

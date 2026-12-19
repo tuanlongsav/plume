@@ -51,7 +51,8 @@ extension InjectedScript {
     // while it remounts. Bubble mode also lists chats from other lists than
     // the one the sidebar shows (a community's channels, the Groups tab), so
     // if the row is still missing, show those lists one by one, starting with
-    // `preferredSource` (where native code last read it), and look again.
+    // `preferredSource` (where native code last read it), and look again. A
+    // community's channel has a fixed route instead: see `sources`.
     // Every step is bounded and ends by itself, never a standing loop; a
     // newer call cancels this one; and nothing here ever loads a URL — a
     // reload would empty the inbox. Native code re-applies the class once
@@ -64,13 +65,16 @@ extension InjectedScript {
             var out = [];
             function add(s) { if (s && out.indexOf(s) === -1) out.push(String(s)); }
             var m = /\/c\/([^\/?#]+)\//.exec(String(href || ""));
-            // On another community's channel list, neither the Communities
-            // tab nor the target's folder is in reach: back to the inbox first.
+            if (!m) { add(preferredSource); add("all"); add("groups"); return out; }
+            // A community's channel. The link to its folder exists only
+            // while the Communities tab is selected, so that tab always
+            // comes before the folder, whichever list the row was last read
+            // from. On another community's channel list neither is in
+            // reach: back to the inbox first. And the search ends on the
+            // inbox, where the main window expects the sidebar.
             var here = /^\/(?:messages\/)?c\/([^\/?#]+)/.exec(String(location.pathname || ""));
-            if (m && here && here[1] !== m[1]) add("all");
-            add(preferredSource);
-            if (m) { add("communities"); add("groups"); add("community:" + m[1]); add("all"); }
-            else { add("all"); add("groups"); }
+            if (here && here[1] !== m[1]) out.push("all");
+            out.push("communities", "community:" + m[1], "groups", "all");
             return out;
         }
         // Up to `tries` more looks, `delay` ms apart; done(null) = cancelled.

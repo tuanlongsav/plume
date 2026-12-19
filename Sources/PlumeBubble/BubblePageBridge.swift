@@ -47,6 +47,15 @@ final class BubbleConversationFeed {
     /// or a scan starts or stops: a plain read already in flight then is
     /// older than that change and must not undo it.
     private var readGeneration: UInt64 = 0
+    /// From `beginDelete` to `endDelete`: Messenger's own delete flow owns
+    /// the sidebar. A scan switching lists under it would take the row away
+    /// mid-flow, and the flow reads a row that is gone as a chat deleted.
+    /// Counted: a second delete asked for meanwhile is refused at once, and
+    /// its end must not unlock the first.
+    private var deletesInFlight = 0
+    var isDeleting: Bool { deletesInFlight > 0 }
+    /// A scan was stopped or turned away for a delete; see `endDelete`.
+    private var scanCutByDelete = false
 
     /// After a read changed what the store holds.
     var onChange: () -> Void = {}
@@ -59,8 +68,11 @@ final class BubbleConversationFeed {
     /// Communities opened one by one when their tab lists only folders.
     static let maxFolders = 3
 
-    init(bridge: BubblePageBridge) {
+    private let mountDelay: TimeInterval
+
+    init(bridge: BubblePageBridge, mountDelay: TimeInterval = BubbleConversationFeed.mountDelay) {
         self.bridge = bridge
+        self.mountDelay = mountDelay
     }
 
     func seed(_ conversations: [BubbleConversation], activeTab: String, pageURL: URL?) {
@@ -74,8 +86,10 @@ final class BubbleConversationFeed {
         readGeneration &+= 1
         store.markRead(id: id)
     }
+    /// A scan step or a plain read already in flight was taken while the
+    /// chat was still listed and would file it back: both are dropped.
     func remove(id: String) {
-        readGeneration &+= 1
+        cancelScan()
         store.remove(id: id)
     }
     func preferredSource(forID id: String) -> String? { store.preferredSource(forID: id) }
@@ -84,7 +98,7 @@ final class BubbleConversationFeed {
     /// folded or shows the picker): a full scan at most every few seconds,
     /// otherwise a read of the list on screen.
     func refresh(limit: Int, allowTabSwitch: Bool) {
-        if isScanning {
+        if isScanning || isDeleting {
             refreshAfterScan = max(refreshAfterScan ?? 0, limit)
             return
         }
@@ -125,15 +139,18 @@ final class BubbleConversationFeed {
             }
         }
         guard let partition else { return false }
+        // A list left scrolled down (the picker's "load more", the user in
+        // the main window) starts at older rows: they must not lead.
         store.update(partition: partition, conversations: snap.items, batchRevision: batch,
-                     appendingOlder: appendingOlder)
+                     appendingOlder: appendingOlder || snap.scrolledDown)
         return true
     }
 
     /// Read the list on screen, then the other lists the page offers, and
     /// end on the inbox. `completion` runs only if no newer scan or cancel
-    /// overtook this one.
+    /// overtook this one, and never for a scan asked for during a delete.
     func scan(limit: Int, includeGroups: Bool, completion: (() -> Void)? = nil) {
+        guard !isDeleting else { scanCutByDelete = true; return }
         scanGeneration &+= 1
         readGeneration &+= 1
         let gen = scanGeneration
@@ -161,16 +178,20 @@ final class BubbleConversationFeed {
         guard scanGeneration == gen else { return }
         guard let target = pending.first else { finishScan(completion); return }
         var rest = Array(pending.dropFirst())
-        var read = read
-        read.insert(target)
         bridge.switchSidebar(to: target) { [weak self] switched in
             guard let self, self.scanGeneration == gen else { return }
+            // A list that could not be shown was not read: it stays out of
+            // `read`, so a later plan may still reach it another way.
             guard switched else {
                 self.step(rest, read: read, sideLeft: sideLeft, includeGroups: includeGroups,
                           limit: limit, batch: batch, gen: gen, completion: completion)
                 return
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.mountDelay) { [weak self] in
+            // Between two community folders the scan passes the Communities
+            // tab again; only its first read may add folders to open.
+            let firstRead = !read.contains(target)
+            let read = read.union([target])
+            DispatchQueue.main.asyncAfter(deadline: .now() + self.mountDelay) { [weak self] in
                 guard let self, self.scanGeneration == gen else { return }
                 self.bridge.fetchConversationSnapshot(limit: limit) { [weak self] snap in
                     guard let self, self.scanGeneration == gen else { return }
@@ -180,7 +201,7 @@ final class BubbleConversationFeed {
                         // The Communities tab may list communities, not their
                         // channels: open a few of them, then on to the rest
                         // (which always ends on the inbox).
-                        if target == "communities" {
+                        if target == "communities", firstRead {
                             rest = UnifiedConversationStore.communityFolderSteps(
                                 after: snap, alreadyRead: read, maxFolders: Self.maxFolders) + rest
                         }
@@ -222,6 +243,36 @@ final class BubbleConversationFeed {
         readGeneration &+= 1
         isScanning = false
         refreshAfterScan = nil
+    }
+
+    /// A chat is about to be deleted (the confirmation included): stop the
+    /// scan in flight and start no other until `endDelete`. A `refresh`
+    /// meanwhile is kept for then; plain reads still go through.
+    func beginDelete() {
+        deletesInFlight += 1
+        guard deletesInFlight == 1 else { return }
+        scanCutByDelete = isScanning
+        cancelScan()
+    }
+
+    /// The delete ended, either way. True when a scan was stopped or turned
+    /// away for it: the lists are then not all up to date, the sidebar may
+    /// be on the tab that scan had reached, and the next refresh is a full
+    /// scan, which ends on the inbox. (After a chat was removed the kept
+    /// refresh is gone too: see `remove`.)
+    @discardableResult
+    func endDelete() -> Bool {
+        guard isDeleting else { return false }
+        deletesInFlight -= 1
+        guard !isDeleting else { return false }
+        let cut = scanCutByDelete
+        scanCutByDelete = false
+        if cut { lastFullScan = -.infinity }
+        if let limit = refreshAfterScan {
+            refreshAfterScan = nil
+            readCurrent(limit: limit)
+        }
+        return cut
     }
 
     /// Leaving bubble mode: the main window expects the whole inbox, not a

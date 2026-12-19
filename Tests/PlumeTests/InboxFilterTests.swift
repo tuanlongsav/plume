@@ -183,14 +183,45 @@ final class InboxNavTests: XCTestCase {
                        "https://www.facebook.com/messages/c/777/")
     }
 
-    /// The row to open is in another list: the lists are shown one by one,
-    /// the preferred one first, until the row appears; nothing is loaded.
-    private func retryContext() -> JSContext {
-        let c = JSContext()!
+    func testLabelsNeverOverrideOffSiteLinks() {
+        let c = sidebar(path: "/messages/c/111/", controls: """
+        [control("Groups", { href: "https://example.org/messages/" }),
+         control("All", { href: "http://www.facebook.com/messages/" }),
+         control("Chats", { href: "https://example.org/" })]
+        """)
+        for target in ["groups", "all", "chats"] {
+            XCTAssertEqual(c.evaluateScript("__plumeSwitchSidebar('\(target)')")?.toBool(), false)
+        }
+        XCTAssertEqual(c.evaluateScript("clicked.length")?.toInt32(), 0)
+        c.evaluateScript("CONTROLS.push(control('Groups', { href: '/messages/' }))")
+        XCTAssertEqual(c.evaluateScript("__plumeSwitchSidebar('groups')")?.toBool(), true)
+        XCTAssertEqual(c.evaluateScript("clicked.join()")?.toString(), "Groups")
+    }
+
+    func testScrolledSidebarIsReportedInSnapshot() {
+        let c = sidebar(path: "/messages/t/1/", controls: "[]")
         c.evaluateScript("""
-        var window = this;
-        var location = { href: "https://www.facebook.com/messages/t/1/", pathname: "/messages/t/1/" };
-        var clicked = [], switched = [], timers = [];
+        var scroller = { scrollHeight: 900, clientHeight: 300, scrollTop: 40 };
+        function plumeListRows() { return [{ parentElement: { parentElement: scroller } }]; }
+        document.addEventListener = function () {};
+        """)
+        c.evaluateScript(InjectedScript.conversationSnapshotJS)
+        XCTAssertNil(c.exception, c.exception?.toString() ?? "")
+        XCTAssertEqual(c.evaluateScript("typeof __plumeSidebarState().scrolledDown")?.toString(), "boolean")
+        XCTAssertEqual(c.evaluateScript("JSON.parse(__plumeConvSnapshot(5)).scrolledDown")?.toBool(), false)
+        c.evaluateScript("scroller.scrollTop = 41")
+        XCTAssertEqual(c.evaluateScript("JSON.parse(__plumeConvSnapshot(5)).scrolledDown")?.toBool(), true)
+        c.evaluateScript("plumeListRows = function () { return []; }")
+        XCTAssertEqual(c.evaluateScript("__plumeSidebarState().scrolledDown")?.toBool(), false)
+    }
+
+    /// The folder link exists only while the Communities tab is selected.
+    private func retryContext() -> JSContext {
+        let c = sidebar(path: "/messages/t/1/", controls: """
+        [control("All"), control("Communities")]
+        """)
+        c.evaluateScript("""
+        var switched = [], timers = [];
         var ROWS = [];
         function setTimeout(fn) { timers.push(fn); return timers.length; }
         function makeRow(href) {
@@ -203,17 +234,27 @@ final class InboxNavTests: XCTestCase {
                 }
             };
         }
-        var document = {
-            querySelectorAll: function () { return ROWS; },
-            documentElement: { classList: { contains: function () { return false; }, remove: function () {} } }
+        var select = document.querySelectorAll;
+        document.querySelectorAll = function (sel) {
+            return sel.indexOf('[role="row"]') === 0 ? ROWS : select(sel);
+        };
+        document.documentElement = { classList: { contains: function () { return false; } } };
+        CONTROLS[0].click = function () { LINKS = []; ROWS = []; location.pathname = "/messages/"; };
+        CONTROLS[1].click = function () {
+            var link = anchor("/messages/c/555/");
+            link.click = function () {
+                ROWS = [makeRow("https://www.facebook.com/messages/c/555/t/9001/")];
+                LINKS = [];
+            };
+            LINKS = [link];
         };
         """)
         c.evaluateScript(InjectedScript.threadHelpersJS)
         c.evaluateScript("""
+        var switchSidebar = window.__plumeSwitchSidebar;
         window.__plumeSwitchSidebar = function (t) {
             switched.push(t);
-            if (t === "community:555") ROWS = [makeRow("https://www.facebook.com/messages/c/555/t/9001/")];
-            return t !== "groups";
+            return switchSidebar(t);
         };
         function drain() { var n = 0; while (timers.length && n++ < 200) timers.shift()(); }
         """)
@@ -229,22 +270,23 @@ final class InboxNavTests: XCTestCase {
             .then(function (v) { r = v; });
         drain();
         """)
-        XCTAssertEqual(c.evaluateScript("switched.join(',')")?.toString(), "communities,groups,community:555")
+        XCTAssertEqual(c.evaluateScript("switched.join(',')")?.toString(), "communities,community:555")
         XCTAssertEqual(c.evaluateScript("r")?.toBool(), true)
         XCTAssertEqual(c.evaluateScript("clicked.join(',')")?.toString(),
                        "https://www.facebook.com/messages/c/555/t/9001/")
     }
 
-    func testOpenThreadRetryStartsWithThePreferredList() {
+    func testOpenThreadRetryNeedsCommunitiesEvenWithPreferredFolder() {
         let c = retryContext()
+        XCTAssertEqual(c.evaluateScript("switchSidebar('community:555')")?.toBool(), false)
         c.evaluateScript("""
         var r = "pending";
         window.__plumeOpenThreadRetry("https://www.facebook.com/messages/c/555/t/9001/", false, "community:555")
             .then(function (v) { r = v; });
         drain();
         """)
-        XCTAssertEqual(c.evaluateScript("switched.join(',')")?.toString(), "community:555")
-        XCTAssertEqual(c.evaluateScript("r")?.toBool(), true)
+        XCTAssertEqual(c.evaluateScript("switched.join(',')")?.toString(), "communities,community:555")
+        XCTAssertEqual(c.evaluateScript("r === true")?.toBool(), true)
     }
 
     // From community A's channel list, a channel of community B: the inbox
@@ -259,8 +301,8 @@ final class InboxNavTests: XCTestCase {
         drain();
         """)
         XCTAssertEqual(c.evaluateScript("switched.join(',')")?.toString(),
-                       "all,community:555")
-        XCTAssertEqual(c.evaluateScript("r")?.toBool(), true)
+                       "all,communities,community:555")
+        XCTAssertEqual(c.evaluateScript("r === true")?.toBool(), true)
 
         // Same community: no detour.
         let same = retryContext()
@@ -285,6 +327,20 @@ final class InboxNavTests: XCTestCase {
         XCTAssertEqual(c.evaluateScript("r")?.toBool(), false)
         XCTAssertEqual(c.evaluateScript("clicked.length")?.toInt32(), 0)
         XCTAssertEqual(c.evaluateScript("timers.length")?.toInt32(), 0)
+    }
+
+    func testMissingChannelEndsOnInboxEvenWhenStartingInAnotherFolder() {
+        let c = retryContext()
+        c.evaluateScript("""
+        location.pathname = "/messages/c/111/t/5/";
+        var r = "pending";
+        __plumeOpenThreadRetry("/messages/c/555/t/42/", false, "groups").then(function (v) { r = v; });
+        drain();
+        """)
+        XCTAssertEqual(c.evaluateScript("switched.join(',')")?.toString(),
+                       "all,communities,community:555,groups,all")
+        XCTAssertEqual(c.evaluateScript("r === false")?.toBool(), true)
+        XCTAssertEqual(c.evaluateScript("clicked.length")?.toInt32(), 0)
     }
 
     // A newer open cancels the list-by-list search of the older one.

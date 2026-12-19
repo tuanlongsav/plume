@@ -159,8 +159,10 @@ public struct UnifiedConversationStore {
     /// leaves the sidebar where the main window expects it. Communities is
     /// read whenever the page has it; Groups when asked for (opening the
     /// picker, entering bubble mode) or when there is no Communities tab, at
-    /// most `maxSideTabs` of them. Empty when the screen already showed the
-    /// inbox and nothing else needs reading.
+    /// most `maxSideTabs` of them. Groups goes first: reading Communities
+    /// can end inside a community's channel list, which shows no tabs.
+    /// Empty when the screen already showed the inbox and nothing else needs
+    /// reading.
     public static func scanPlan(activeTab: String, availableTabs: [String],
                                 inCommunityFolder: Bool, includeGroups: Bool,
                                 alreadyRead: Set<String> = [], maxSideTabs: Int = 2) -> [String] {
@@ -174,6 +176,7 @@ public struct UnifiedConversationStore {
             side.append("groups")
         }
         side = Array(side.prefix(max(0, maxSideTabs)))
+        if side == ["communities", "groups"] { side = ["groups", "communities"] }
         let offInbox = inCommunityFolder || (!activeTab.isEmpty && activeTab != "all")
         guard !side.isEmpty || offInbox else { return [] }
         return side + ["all"]
@@ -181,7 +184,9 @@ public struct UnifiedConversationStore {
 
     /// After the Communities tab was read: the community folders to open, one
     /// by one, when the tab listed communities rather than their channels.
-    /// None when it already showed channels (`/t/` rows were read).
+    /// None when it already showed channels (`/t/` rows were read). A
+    /// community's channel list has no link to the next community, so between
+    /// two folders the steps go back through the inbox to the Communities tab.
     public static func communityFolderSteps(after snapshot: ConversationSnapshot,
                                             alreadyRead: Set<String> = [],
                                             maxFolders: Int = 3) -> [String] {
@@ -191,7 +196,8 @@ public struct UnifiedConversationStore {
             let step = "community:" + folder
             if !alreadyRead.contains(step), !out.contains(step) { out.append(step) }
         }
-        return Array(out.prefix(max(0, maxFolders)))
+        return Array(out.prefix(max(0, maxFolders))
+            .map { [$0] }.joined(separator: ["all", "communities"]))
     }
 
     /// File a read of one list. Rows come in Messenger's order (newest

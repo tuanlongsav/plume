@@ -132,6 +132,11 @@ extension InjectedScript {
     if (!button) return "no-menu";
 
     var menusBefore = snapshot('[role="menu"]', '[role="menuitem"]');
+    // The wait above let the page move on: Messenger's virtualised list may
+    // have unmounted the row, or handed it to another chat (a list switched,
+    // a new message reordering it). Its menu is then another chat's menu.
+    var rowLink = row.isConnected ? row.querySelector('a[role="link"][href]') : null;
+    if (!rowLink || M.threadId(rowLink.href) !== id) return "no-row";
     button.click();
     var item = await until(function () {
         var menus = fresh('[role="menu"]', menusBefore, '[role="menuitem"]');

@@ -51,6 +51,15 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
     private var pickerStalls = 0
     private static let pickerPage = 24
     private static let pickerMax = 200
+    /// A beat for React to mount the rows a "load more" scroll revealed.
+    static let pickerMountDelay: TimeInterval = 0.28
+    /// Bumped whenever the picker is shown or put away (`showPicker`,
+    /// `collapse`, `dismiss`). An answer the page gives late — the scan
+    /// started as the picker opened, the read that follows a "load more"
+    /// scroll — belongs to the showing that asked for it: it must not
+    /// repaint, re-page or un-busy a newer one, nor read the sidebar in the
+    /// middle of the newer one's scan.
+    private var pickerGeneration: UInt64 = 0
 
     var onPromoteOverlayStack: () -> Void = {}
     var onScheduleOverlayPromote: (_ whileExpandedOnly: Bool) -> Void = { _ in }
@@ -136,6 +145,7 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
         // put back by the bubble controller, which owns the scans.)
         isExpanded = false
         showingPicker = false
+        pickerGeneration &+= 1
         cancelThreadOpen()
         pushCardClip()
         releaseWebView()
@@ -333,6 +343,7 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
         guard isExpanded else { return }
         cancelPendingCollapse()
         cancelThreadOpen()
+        pickerGeneration &+= 1
         theater.stopPolling()
         if theater.isActive { theater.exit(restore: true) }
         isExpanded = false
@@ -528,6 +539,10 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
     }
 
     private func showPicker() {
+        // An open still walking the sidebar's lists for its row would switch
+        // them under the scan below, and settle the card on its thread.
+        cancelThreadOpen()
+        pickerGeneration &+= 1
         showingPicker = true
         pushCardClip()
         let size = BubbleCardLayout.pickerContentSize(
@@ -542,22 +557,7 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
             self.showThread(convo.url)
         }
         listView.onLoadMore = { [weak self] in self?.loadMorePicker() }
-        listView.onDelete = { [weak self] convo in
-            guard let self else { return }
-            let source = self.feed.preferredSource(forID: convo.id)
-            self.pageBridge.deleteConversation(convo, preferredSource: source) { [weak self] deleted in
-                guard let self, deleted else { return }
-                self.feed.remove(id: convo.id)
-                self.onRemoveConversationHead(convo.id)
-                if self.showingPicker {
-                    // From the store, not a re-read: Messenger may not have
-                    // dropped the row yet, and a re-read would bring it back.
-                    self.listView.set(self.feed.merged(limit: self.pickerLimit),
-                                      canLoadMore: self.pickerLimit < Self.pickerMax,
-                                      preserveScroll: true)
-                }
-            }
-        }
+        listView.onDelete = { [weak self] convo in self?.deleteFromPicker(convo) }
         installContent(listView)
         resetPickerPaging()
         // What is already known shows at once, so the list never flashes
@@ -567,14 +567,54 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
             lastPickerCount = cached.count
             listView.set(cached, canLoadMore: pickerLimit < Self.pickerMax, preserveScroll: false)
         }
+        scanForPicker(preserveScroll: !cached.isEmpty)
+    }
+
+    /// Read every list and show the result, unless the picker was put away
+    /// (or put away and shown again) before the scan ended.
+    private func scanForPicker(preserveScroll: Bool) {
+        let gen = pickerGeneration
         listView.setLoadMoreBusy(true)
         feed.scan(limit: pickerLimit, includeGroups: true) { [weak self] in
-            guard let self, self.showingPicker else { return }
+            guard let self, self.showingPicker, self.pickerGeneration == gen else { return }
             let convos = self.feed.merged(limit: self.pickerLimit)
             self.lastPickerCount = convos.count
             self.listView.set(convos, canLoadMore: self.pickerLimit < Self.pickerMax,
-                              preserveScroll: !cached.isEmpty)
+                              preserveScroll: preserveScroll)
             self.listView.setLoadMoreBusy(false)
+        }
+    }
+
+    /// Messenger's delete flow finds the chat's row in the sidebar and takes
+    /// the row going away as the chat deleted. From here (the confirmation
+    /// included) until it ends, nothing else may switch the sidebar's lists:
+    /// neither an open still searching for its row, nor a scan.
+    private func deleteFromPicker(_ convo: BubbleConversation) {
+        cancelThreadOpen()
+        let feed = self.feed
+        feed.beginDelete()
+        let source = feed.preferredSource(forID: convo.id)
+        pageBridge.deleteConversation(convo, preferredSource: source) { [weak self] deleted in
+            // Also drops any read taken while the chat was still listed.
+            if deleted { feed.remove(id: convo.id) }
+            let scanCut = feed.endDelete()
+            guard let self else { return }
+            if deleted { self.onRemoveConversationHead(convo.id) }
+            guard self.showingPicker else { return }
+            if deleted {
+                // From the store, not a re-read: Messenger may not have
+                // dropped the row yet, and a re-read would bring it back.
+                self.listView.set(self.feed.merged(limit: self.pickerLimit),
+                                  canLoadMore: self.pickerLimit < Self.pickerMax,
+                                  preserveScroll: true)
+            }
+            // The scan the delete stopped never reported back.
+            guard scanCut else { return }
+            if deleted {
+                self.listView.setLoadMoreBusy(false)
+            } else {
+                self.scanForPicker(preserveScroll: true)
+            }
         }
     }
 
@@ -588,11 +628,14 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
     /// show the merged list one page longer.
     private func refreshPicker(preserveScroll: Bool, expandFirst: Bool) {
         listView.setLoadMoreBusy(true)
+        let gen = pickerGeneration
         let finish: () -> Void = { [weak self] in
-            guard let self else { return }
+            // Put away during the wait: a newer showing has its own paging
+            // and its own scan, which this read would cut into.
+            guard let self, self.showingPicker, self.pickerGeneration == gen else { return }
             let want = self.pickerLimit
             self.feed.readCurrent(limit: want, appendingOlder: expandFirst) { [weak self] in
-                guard let self, self.showingPicker else { return }
+                guard let self, self.showingPicker, self.pickerGeneration == gen else { return }
                 let convos = self.feed.merged(limit: want)
                 let grew = convos.count > self.lastPickerCount
                 if grew { self.pickerStalls = 0 }
@@ -605,13 +648,14 @@ final class BubbleCardCoordinator: NSObject, NSWindowDelegate {
         }
         guard expandFirst else { finish(); return }
         pageBridge.expandConversationList {
-            // Give React a beat to mount the newly revealed rows.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { finish() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.pickerMountDelay) { finish() }
         }
     }
 
     private func loadMorePicker() {
-        guard pickerLimit < Self.pickerMax else {
+        // During a delete, scrolling Messenger's list could unmount the row
+        // its flow is working on.
+        guard pickerLimit < Self.pickerMax, !feed.isDeleting else {
             listView.setLoadMoreBusy(false)
             return
         }

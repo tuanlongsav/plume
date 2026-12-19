@@ -120,17 +120,50 @@ final class ThreadDeletionCoordinator: NSObject {
         pageBridge.deleteThread(url: url) { [weak self, weak pageBridge] outcome in
             guard outcome == .noRow, let source = preferredSource, !source.isEmpty,
                   let self, let pageBridge else { finish(outcome); return }
-            pageBridge.switchSidebar(to: source) { [weak self, weak pageBridge] switched in
-                guard switched, self != nil, let pageBridge else { finish(outcome); return }
-                DispatchQueue.main.asyncAfter(deadline: .now() + Self.mountDelay) { [weak pageBridge] in
-                    guard let pageBridge else { finish(outcome); return }
-                    pageBridge.deleteThread(url: url) { [weak pageBridge] retried in
-                        if source != "all" { pageBridge?.switchSidebar(to: "all") { _ in } }
-                        finish(retried)
-                    }
+            // Whatever was shown on the way (a route can stop half-way), the
+            // sidebar is back on the inbox, and mounted, before anyone is
+            // told: the bubbles read the list again as soon as this ends.
+            let restore: (ThreadDeleteOutcome) -> Void = { [weak self, weak pageBridge] result in
+                guard source != "all", let self, let pageBridge else { finish(result); return }
+                self.showSidebar([["all"]], on: pageBridge) { _ in finish(result) }
+            }
+            self.showSidebar(Self.sidebarRoutes(to: source), on: pageBridge) { [weak pageBridge] shown in
+                guard shown, let pageBridge else { restore(outcome); return }
+                pageBridge.deleteThread(url: url, completion: restore)
+            }
+        }
+    }
+
+    /// The ways to show `source`, most direct first. The link to a
+    /// community's folder exists only while the Communities tab is selected,
+    /// so when the folder cannot be shown from the list on screen, that tab
+    /// is shown first — and from another community's channel list, which
+    /// has no tabs, the inbox before it.
+    static func sidebarRoutes(to source: String) -> [[String]] {
+        guard source.hasPrefix("community:") else { return [[source]] }
+        return [[source], ["communities", source], ["all", "communities", source]]
+    }
+
+    /// Show the first of `routes` whose every list could be shown, waiting
+    /// after each for its rows to mount; false when none could.
+    private func showSidebar(_ routes: [[String]], on pageBridge: MessengerPageBridge,
+                             completion: @escaping (Bool) -> Void) {
+        guard let route = routes.first else { completion(false); return }
+        let others = Array(routes.dropFirst())
+        func step(_ pending: ArraySlice<String>) {
+            guard let target = pending.first else { completion(true); return }
+            pageBridge.switchSidebar(to: target) { [weak self, weak pageBridge] switched in
+                guard let self, let pageBridge else { completion(false); return }
+                guard switched else {
+                    self.showSidebar(others, on: pageBridge, completion: completion)
+                    return
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.mountDelay) {
+                    step(pending.dropFirst())
                 }
             }
         }
+        step(route[...])
     }
 
     /// Long enough for React to mount the rows of the list just shown.

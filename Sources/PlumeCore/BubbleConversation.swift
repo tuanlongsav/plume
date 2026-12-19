@@ -109,16 +109,21 @@ public struct ConversationSnapshot: Equatable {
     public let inCommunityFolder: Bool
     /// Communities the sidebar lists by folder (`c/<folder>/`), at most a few.
     public let communityFolders: [String]
+    /// The list was scrolled away from its newest rows: the read starts
+    /// further down, and its first row is not the newest chat.
+    public let scrolledDown: Bool
     public let pageURL: URL?
 
     public init(items: [BubbleConversation], activeTab: String = "",
                 availableTabs: [String] = [], inCommunityFolder: Bool = false,
-                communityFolders: [String] = [], pageURL: URL? = nil) {
+                communityFolders: [String] = [], scrolledDown: Bool = false,
+                pageURL: URL? = nil) {
         self.items = items
         self.activeTab = activeTab
         self.availableTabs = availableTabs
         self.inCommunityFolder = inCommunityFolder
         self.communityFolders = communityFolders
+        self.scrolledDown = scrolledDown
         self.pageURL = pageURL
     }
 
@@ -130,6 +135,7 @@ public struct ConversationSnapshot: Equatable {
         public let availableTabs: [String]
         public let inCommunityFolder: Bool
         public let communityFolders: [String]
+        public let scrolledDown: Bool
         public let url: String
 
         private struct Lossy: Decodable {
@@ -144,11 +150,12 @@ public struct ConversationSnapshot: Equatable {
             availableTabs = (try? c.decodeIfPresent([String].self, forKey: .availableTabs)) ?? []
             inCommunityFolder = (try? c.decodeIfPresent(Bool.self, forKey: .inCommunityFolder)) ?? false
             communityFolders = (try? c.decodeIfPresent([String].self, forKey: .communityFolders)) ?? []
+            scrolledDown = (try? c.decodeIfPresent(Bool.self, forKey: .scrolledDown)) ?? false
             url = (try? c.decodeIfPresent(String.self, forKey: .url)) ?? ""
         }
 
         enum CodingKeys: String, CodingKey {
-            case items, activeTab, availableTabs, inCommunityFolder, communityFolders, url
+            case items, activeTab, availableTabs, inCommunityFolder, communityFolders, scrolledDown, url
         }
     }
 
@@ -158,6 +165,7 @@ public struct ConversationSnapshot: Equatable {
                   availableTabs: raw.availableTabs,
                   inCommunityFolder: raw.inCommunityFolder,
                   communityFolders: raw.communityFolders.filter { !$0.isEmpty },
+                  scrolledDown: raw.scrolledDown,
                   pageURL: URL(string: raw.url))
     }
 

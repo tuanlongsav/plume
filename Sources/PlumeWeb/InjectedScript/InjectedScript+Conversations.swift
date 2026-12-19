@@ -56,7 +56,8 @@ extension InjectedScript {
     /// unified scan and for opening a chat whose row is in another list. On
     /// demand only. Looks in the navigation landmarks, never in the open
     /// conversation, the top bar or the rows themselves, and only at exact
-    /// labels; a tab already selected is not clicked again. Part of
+    /// labels; a tab already selected is not clicked again, and a control
+    /// that is a link is clicked only when it stays on the site. Part of
     /// `threadHelpersJS`, so a page whose document-start script predates it
     /// gets it with the helpers.
     public static let sidebarNavJS = #"""
@@ -101,6 +102,27 @@ extension InjectedScript {
             var label = labelOf(el);
             return label.length > 30 ? "" : L.kindOf(label);
         }
+        // A labelled control that is a link (`<a href>`): its label alone
+        // does not make it safe to click. Controls without a link are.
+        function staysOnSite(el) {
+            var href = el.getAttribute && el.getAttribute("href");
+            return !href || pathOf(el) !== "";
+        }
+        // Whether the chat list is scrolled away from its newest rows (the
+        // picker's "load more", the user in the main window): the rows
+        // mounted then are older ones. The same scroll area
+        // `__plumeExpandConvList` moves.
+        function listScrolledDown() {
+            try {
+                var seed = plumeListRows()[0];
+                var el = seed && seed.parentElement;
+                for (var d = 0; d < 14 && el; d++, el = el.parentElement) {
+                    if (!(el.scrollHeight > el.clientHeight + 40)) continue;
+                    return el.scrollTop > 40;
+                }
+            } catch (e) {}
+            return false;
+        }
         function isOn(el) {
             return el.getAttribute("aria-selected") === "true" ||
                    el.getAttribute("aria-pressed") === "true" ||
@@ -123,14 +145,15 @@ extension InjectedScript {
 
         window.__plumeSidebarState = function () {
             var st = { activeTab: "", availableTabs: [], inCommunityFolder: false,
-                       communityFolders: [], url: String(location.href) };
+                       communityFolders: [], scrolledDown: false, url: String(location.href) };
             try {
+                st.scrolledDown = listScrolledDown();
                 var L = window.__plumeInboxNavLabels;
                 if (!L) return st;
                 var els = navControls();
                 for (var i = 0; i < els.length; i++) {
                     var k = kindOf(L, els[i]);
-                    if (TABS.indexOf(k) === -1) continue;
+                    if (TABS.indexOf(k) === -1 || !staysOnSite(els[i])) continue;
                     if (st.availableTabs.indexOf(k) === -1) st.availableTabs.push(k);
                     if (!st.activeTab && isOn(els[i])) st.activeTab = k;
                 }
@@ -168,7 +191,7 @@ extension InjectedScript {
                 var els = navControls();
                 if (target !== "chats") {
                     for (i = 0; i < els.length; i++) {
-                        if (kindOf(L, els[i]) !== target) continue;
+                        if (kindOf(L, els[i]) !== target || !staysOnSite(els[i])) continue;
                         if (!isOn(els[i])) els[i].click();
                         return true;
                     }
@@ -181,7 +204,10 @@ extension InjectedScript {
                 for (i = 0; i < els.length; i++) {
                     el = els[i];
                     var label = labelOf(el);
-                    if (label.length <= 30 && L.is(label, "chatsNav")) { el.click(); return true; }
+                    if (label.length <= 30 && L.is(label, "chatsNav") && staysOnSite(el)) {
+                        el.click();
+                        return true;
+                    }
                 }
                 for (i = 0; i < els.length; i++) {
                     var path = pathOf(els[i]);
@@ -380,7 +406,7 @@ extension InjectedScript {
         // whether they are the inbox, a tab of it, or a community's channels.
         window.__plumeConvSnapshot = function (limit) {
             var st = { activeTab: "", availableTabs: [], inCommunityFolder: false,
-                       communityFolders: [], url: "" };
+                       communityFolders: [], scrolledDown: false, url: "" };
             try { if (window.__plumeSidebarState) st = window.__plumeSidebarState(); } catch (e) {}
             var items = [];
             try { items = JSON.parse(window.__plumeConvList(limit)); } catch (e) {}
@@ -390,6 +416,7 @@ extension InjectedScript {
                 availableTabs: st.availableTabs || [],
                 inCommunityFolder: !!st.inCommunityFolder,
                 communityFolders: st.communityFolders || [],
+                scrolledDown: !!st.scrolledDown,
                 url: st.url || String(location.href)
             });
         };
